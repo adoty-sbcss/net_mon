@@ -90,8 +90,18 @@ if ! "${DC[@]}" exec -T postgres sh -c \
     exit 1
 fi
 
+# Label THIS dump with its commit (an immutable sidecar beside it) before anything
+# points at it. A dump that cannot be labelled is discarded: an unlabelled dump
+# reads as a pre-REL-8 one and would be restored onto any commit.
+if ! { printf '%s\n' "$SNAP_COMMIT" >"$TARGET.sha"; } 2>/dev/null \
+        && ! printf '%s\n' "$SNAP_COMMIT" | sudo -n tee "$TARGET.sha" >/dev/null 2>&1; then
+    log "ERROR: could not label the snapshot with its commit; discarding it"
+    rm -f "$TARGET" 2>/dev/null || sudo -n rm -f "$TARGET" 2>/dev/null || true
+    exit 1
+fi
+
 SIZE="$(stat -c %s "$TARGET" 2>/dev/null || echo 0)"
-log "snapshot done: $(basename "$TARGET") ($SIZE bytes)"
+log "snapshot done: $(basename "$TARGET") ($SIZE bytes, commit ${SNAP_COMMIT:0:12})"
 
 # Pruning: delete snapshots older than RETENTION_DAYS, keep at least 1 most recent.
 KEEP_LIST="$(ls -1t "$SNAP_DIR"/netmon_*.sql.gz 2>/dev/null | head -1 || true)"
@@ -102,7 +112,7 @@ while IFS= read -r f; do
     [[ "$f" == "$KEEP_LIST" ]] && continue
     age_days=$(( ( $(date +%s) - $(stat -c %Y "$f") ) / 86400 ))
     if (( age_days > RETENTION_DAYS )); then
-        rm -f "$f"
+        rm -f "$f" "$f.sha"
         log "pruned $(basename "$f") (age ${age_days}d)"
         PRUNED=$((PRUNED + 1))
     fi
@@ -112,11 +122,8 @@ if (( PRUNED > 0 )); then
     log "pruned $PRUNED old snapshot(s); kept $(ls "$SNAP_DIR"/netmon_*.sql.gz 2>/dev/null | wc -l)"
 fi
 
-# Update the "latest snapshot" symlink for rollback.sh to find easily, and label it
-# with the commit it belongs to (latest.sha) in the same breath.
+# Update the "latest snapshot" symlink for rollback.sh to find easily. Its label is
+# the sidecar of the file it points to (<dump>.sha), written above.
 ln -sfn "$(basename "$TARGET")" "$SNAP_DIR/latest.sql.gz"
-{ printf '%s\n' "$SNAP_COMMIT" >"$SNAP_DIR/latest.sha"; } 2>/dev/null \
-    || printf '%s\n' "$SNAP_COMMIT" | sudo -n tee "$SNAP_DIR/latest.sha" >/dev/null 2>&1 \
-    || log "WARN: could not label the snapshot with its commit; rollback will not restore it"
 
 exit 0

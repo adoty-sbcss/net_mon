@@ -207,10 +207,12 @@ git -C "$REPO_DIR" reset --hard "$TARGET_SHA" >/dev/null 2>&1 || {
 
 # --- 5. Start postgres only, restore from snapshot ---------------------
 
-# The snapshot is restored only onto the commit whose schema it holds.
-# auto-update.sh tags it (latest.sha) when it takes it; a snapshot from before
-# REL-8 has no tag and is restored as it always was.
-SNAP_SHA="$(state_read "$SNAP_DIR/latest.sha")"
+# The snapshot is restored only onto the commit whose schema it holds: the label
+# db-snapshot.sh writes beside each dump (<dump>.sha) before it is published. A
+# dump with no label predates REL-8 (a new one that cannot be labelled is
+# discarded) and is restored as it always was.
+snap_resolve
+SNAP_SHA="$(state_read "$SNAP_FILE.sha")"
 if [[ -n "$SNAP_SHA" && "$SNAP_SHA" != "$TARGET_SHA" ]]; then
     log "snapshot was taken on ${SNAP_SHA:0:8}, not on the target ${TARGET_SHA:0:8} — NOT restoring it; the DB keeps its current state"
 elif snap_exists; then

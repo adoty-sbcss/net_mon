@@ -632,13 +632,20 @@ post_update_checkin() {
 # from if it fails, instead of being treated as "the release this box runs".
 INFLIGHT_FILE="$NETMON_STATE_DIR/update-in-flight"
 INFLIGHT="$(state_read "$INFLIGHT_FILE")"
-INFLIGHT_FROM="${INFLIGHT%% *}"
-INFLIGHT_TO="${INFLIGHT##* }"
+read -r INFLIGHT_FROM INFLIGHT_TO INFLIGHT_GATE <<<"$INFLIGHT" || true
+INFLIGHT_FROM="${INFLIGHT_FROM:-}"; INFLIGHT_TO="${INFLIGHT_TO:-}"; INFLIGHT_GATE="${INFLIGHT_GATE:-0}"
 RECOVERING=0
 if [[ -n "$INFLIGHT" && "$INFLIGHT_TO" == "$LOCAL" ]] && is_full_sha "$INFLIGHT_FROM" && [[ "$INFLIGHT_FROM" != "$LOCAL" ]]; then
     RECOVERING=1
     log "the update ${INFLIGHT_FROM:0:8} -> ${LOCAL:0:8} did not finish last time; verifying it now"
-    if [[ "$TARGET_CHANGED" -eq 0 ]]; then TARGET_CHANGED=1; fi
+    if [[ "$REMOTE" != "$LOCAL" ]]; then
+        # Finish (or undo) that one first; the newer target is the next run's.
+        log "  ${REMOTE:0:8} waits for the next run"
+        REMOTE="$LOCAL"; IMAGE_TAG="$LOCAL"
+        CHANGED=""
+        NEEDS_RECREATE=0
+    fi
+    TARGET_CHANGED=1
 else
     INFLIGHT_FROM=""
 fi
@@ -652,7 +659,7 @@ inflight_clear() {
 # already failed its post-update check here stops the run with the box untouched.
 # "Pinned" decides the status: a pin naming such a commit is an operator error the
 # dashboard should flag (failed); main's tip simply is not ready yet (skipped).
-if [[ "$TARGET_CHANGED" -eq 1 && "$RECOVERING" -eq 0 ]] && sha_failed_here "$REMOTE"; then
+if [[ "$TARGET_CHANGED" -eq 1 ]] && ! { [[ "$RECOVERING" -eq 1 && "$REMOTE" == "$LOCAL" ]]; } && sha_failed_here "$REMOTE"; then
     refuse "${REMOTE:0:8} failed its post-update check on this box ($(sha_failed_when "$REMOTE")); waiting for a newer release"
 fi
 
@@ -706,7 +713,11 @@ fi
 # cannot be measured) verifies with the health check alone: a dashboard or WAN blip
 # must not turn "nothing changed" into a failed update.
 CHECKIN_GATE=0
-if [[ "$TARGET_CHANGED" -eq 1 && "$RECOVERING" -eq 0 ]]; then
+if [[ "$RECOVERING" -eq 1 ]]; then
+    # The baseline was taken before the interrupted run's reset; keep its verdict.
+    CHECKIN_GATE="$INFLIGHT_GATE"
+    [[ "$CHECKIN_GATE" == 1 ]] && log "pre-update: the interrupted run's baseline checked in, so ${LOCAL:0:8} must too"
+elif [[ "$TARGET_CHANGED" -eq 1 ]]; then
     CHECKIN_GATE=1
     if CHECKIN_TRIES=1 post_update_checkin baseline; [[ $? -ne 1 ]]; then
         log "pre-update: ${LOCAL:0:8} checks in, so the new release must too"
@@ -782,7 +793,7 @@ roll_back() {   # roll_back <what failed> <blame>
 # REMOTE is always a fetched commit (origin/main or a verified pin). This handles
 # pinned downgrades and canary-ahead alike, where a plain --ff-only could not.
 if [[ "$REMOTE" != "$LOCAL" ]] || [[ "$RECOVERING" -eq 1 ]]; then
-    state_write "$INFLIGHT_FILE" "$PREV_GOOD $REMOTE" || log "WARN: could not record the in-flight update"
+    state_write "$INFLIGHT_FILE" "$PREV_GOOD $REMOTE $CHECKIN_GATE" || log "WARN: could not record the in-flight update"
 fi
 if ! git reset --hard --quiet "$REMOTE"; then
     log "FATAL: git reset to ${REMOTE:0:8} failed; manual intervention needed"
@@ -869,8 +880,11 @@ else
         log "re-running the health check, and a check-in, on the recreated collector"
         sleep 30
         healthy || roll_back "healthcheck failed after loading the pushed config" yes
-        CHECKIN_TRIES=2 post_update_checkin final; [[ $? -ne 1 ]] \
-            || roll_back "check-in failed after loading the pushed config" if-checkin-works
+        fc=0
+        CHECKIN_TRIES=2 post_update_checkin final || fc=$?
+        if [[ "$fc" -eq 1 ]]; then
+            roll_back "check-in failed after loading the pushed config" if-checkin-works
+        fi
     fi
 fi
 

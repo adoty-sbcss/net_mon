@@ -420,3 +420,40 @@ def test_a_rollback_onto_an_unhealthy_commit_reports_failed(box: dict) -> None:
     assert r["result"]["status"] == "failed", r["out"]
     assert "fails its health check too" in r["result"]["reason"], r["result"]
     assert state(box, "current-sha") == box["a"]                  # unchanged: A passed earlier, not now
+
+
+def test_a_failed_final_checkin_after_a_config_push_rolls_back(box: dict) -> None:
+    images(box, box["a"], box["b"])
+    # baseline ok, post-update says "config pushed" (11), then B cannot check in.
+    (box["stub"] / "checkin_rc").write_text("0,11,1,1,0")
+    r = run_update(box)
+    assert r["result"]["status"] == "rolled_back", r["out"]
+    assert head(box) == box["a"]
+
+
+def test_recovery_keeps_the_interrupted_runs_checkin_verdict(box: dict) -> None:
+    images(box, box["a"], box["b"])
+    _git(box["root"], "checkout", "-q", "--detach", box["b"])
+    (box["state"] / "update-in-flight").write_text(f"{box['a']} {box['b']} 1\n")   # A checked in before
+    (box["stub"] / "checkin_fail_on").write_text(box["b"])                          # B cannot
+    r = run_update(box)
+    assert r["result"]["status"] == "rolled_back", r["out"]
+    assert head(box) == box["a"]
+
+
+def test_recovery_finishes_the_interrupted_release_before_a_newer_target(box: dict) -> None:
+    # A -> B was interrupted; main has moved on to C, which has no image yet.
+    root = box["root"]
+    _git(root, "checkout", "-q", "--detach", box["b"])
+    (root / "release.txt").write_text("c\n")
+    _git(root, "commit", "-q", "-am", "C")
+    c = _git(root, "rev-parse", "HEAD")
+    _git(root, "push", "-q", "origin", f"{c}:refs/heads/main")
+    _git(root, "checkout", "-q", "--detach", box["b"])
+    images(box, box["a"], box["b"])
+    (box["state"] / "update-in-flight").write_text(f"{box['a']} {box['b']} 0\n")
+    r = run_update(box)
+    assert r["result"]["status"] == "ok", r["out"]               # B verified, not refused for C
+    assert head(box) == box["b"]
+    assert state(box, "current-sha") == box["b"]
+    assert not (box["state"] / "update-in-flight").exists()
