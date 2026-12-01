@@ -33,6 +33,9 @@
 set -uo pipefail   # NOT -e: inspect each action's result, keep draining
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# REL-8: the image gate and the update lock (defines no log; safe to source).
+# shellcheck source=../lib/update-common.sh
+[ -f "$REPO_DIR/lib/update-common.sh" ] && . "$REPO_DIR/lib/update-common.sh"
 cd "$REPO_DIR"
 
 # Overridable only so the tests can point it at a temp dir.
@@ -193,17 +196,41 @@ run_action() {
     local action="$1"
     case "$action" in
         restart|host-restart)
+            # Not under an update, weekly refresh or rollback (REL-8): deferred, and
+            # reported, rather than restarting containers in the middle of one.
+            if ! update_lock_free; then
+                log "ACTION restart deferred: an update, weekly refresh or rollback is running"
+                return 1
+            fi
             log "ACTION restart: docker compose restart (no rebuild)"
             "${DC[@]}" restart 2>&1 | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done
             ;;
         rebuild|host-rebuild)
-            log "ACTION rebuild: rebuild collector image + recreate (keeps DB/config/logs)"
-            if "${DC[@]}" build --pull collector 2>&1 | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done; then
-                "${DC[@]}" up -d --force-recreate --remove-orphans 2>&1 | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done
-            else
-                log "  rebuild: image build failed; NOT recreating"
+            # REL-8: "rebuild" re-fetches the CI image for the commit the box runs and
+            # recreates on it; it builds only on a NETMON_ALLOW_LOCAL_BUILD box. The tag
+            # comes from .env (what auto-update chose) or HEAD, never compose's default.
+            if ! update_lock_free; then
+                log "ACTION rebuild deferred: an update, weekly refresh or rollback is running"
                 return 1
             fi
+            local tag
+            tag="$(grep -E '^NETMON_IMAGE_TAG=' "$REPO_DIR/.env" 2>/dev/null | tail -1 | cut -d= -f2-)"
+            [ -n "$tag" ] || tag="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)"
+            log "ACTION rebuild: fetch collector image :${tag:0:12} + recreate (keeps DB/config/logs)"
+            if ci_image_fetch "$tag"; then
+                log "  CI image present"
+            elif local_build_allowed; then
+                log "  no CI image (${IMAGE_FAIL_KIND}); NETMON_ALLOW_LOCAL_BUILD is set, building"
+                if ! NETMON_IMAGE_TAG="$tag" "${DC[@]}" build --pull collector 2>&1 | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done; then
+                    log "  rebuild: image build failed; NOT recreating"
+                    return 1
+                fi
+            else
+                log "  rebuild: no CI image for ${tag:0:12} (${IMAGE_FAIL_KIND}); NOT recreating"
+                return 1
+            fi
+            NETMON_IMAGE_TAG="$tag" "${DC[@]}" up -d --no-build --force-recreate --remove-orphans 2>&1 | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done
+            record_image_source
             ;;
         reboot|host-reboot)
             log "ACTION reboot: rebooting host in 5s"
@@ -212,7 +239,13 @@ run_action() {
             ( sleep 5; "${SUDO[@]}" systemctl reboot ) >/dev/null 2>&1 &
             ;;
         rollback|host-rollback)
-            log "ACTION rollback: scripts/rollback.sh -> last-known-good"
+            # Deferred while an update holds the update lock: it is waiting for the
+            # check-in lock this drain runs under, so waiting here would deadlock both.
+            if ! update_lock_free; then
+                log "ACTION rollback deferred: an update, weekly refresh or rollback is running"
+                return 1
+            fi
+            log "ACTION rollback: scripts/rollback.sh -> the rollback anchor (the passing release before this one)"
             if [ -x "$REPO_DIR/scripts/rollback.sh" ]; then
                 "$REPO_DIR/scripts/rollback.sh" 2>&1 | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done
             else

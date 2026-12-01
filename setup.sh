@@ -104,13 +104,26 @@ echo ""
 # REL-3: pull the prebuilt image; build locally only if the registry is
 # unreachable (the build is reliable again now that Ookla was removed).
 log "Fetching the collector image..."
-if ! dc pull collector; then
-    log "Image pull failed (registry unreachable?); building locally (a few minutes)..."
+# REL-8: CI's image only; a local build only with NETMON_ALLOW_LOCAL_BUILD=1 (a
+# site that cannot reach ghcr.io). `docker compose pull` on a service that also has
+# `build:` can report success without an image, so ask docker directly.
+# shellcheck source=lib/update-common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/update-common.sh"
+FIRST_TAG="$(grep -E '^NETMON_IMAGE_TAG=' .env 2>/dev/null | tail -1 | cut -d= -f2-)"
+FIRST_TAG="${FIRST_TAG:-stable}"
+if ci_image_fetch "$FIRST_TAG"; then
+    log "pulled the CI collector image :${FIRST_TAG:0:12}"
+elif local_build_allowed; then
+    log "No CI image (${IMAGE_FAIL_KIND}); NETMON_ALLOW_LOCAL_BUILD is set, building locally (a few minutes)..."
     dc build
+else
+    echo "ERROR: cannot fetch the collector image ${NETMON_COLLECTOR_IMAGE}:${FIRST_TAG} (${IMAGE_FAIL_KIND})." >&2
+    echo "       Allow this box to reach ghcr.io, or re-run with NETMON_ALLOW_LOCAL_BUILD=1 to build it here." >&2
+    exit 1
 fi
 
 log "Starting containers..."
-dc up -d
+dc up -d --no-build
 
 log "Waiting for the collector to come up..."
 for _ in 1 2 3 4 5 6 7 8 9 10; do

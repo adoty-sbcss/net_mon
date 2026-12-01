@@ -1,24 +1,33 @@
 #!/usr/bin/env bash
-# auto-update.sh — pull latest NetMon from main and apply, with rollback safety.
+# auto-update.sh — move the box to the release its update channel names, using
+# only an image CI published for that commit, with rollback safety.
 #
 # Designed for nightly systemd timer execution. Safe to run by hand too.
 # Logs to syslog via `logger` so journalctl picks it up; also echoes to stdout
 # for interactive runs.
 #
 # Behavior:
+#   0. Take the update lock shared with weekly-deep-refresh.sh and rollback.sh
+#      (another one running: skip this run)
 #   1. git fetch — bail clean if remote is unreachable
 #   2. Resolve the target commit and immutable image for the configured channel
-#   3. Pre-update safety when the target changed:
-#        - pg_dump current DB to /var/lib/netmon/db-snapshots/
-#        - Save current SHA to /var/lib/netmon/last-known-good-sha
-#   4. Reset the checkout to the resolved target
-#   5. Pull the immutable image (or build it locally as a fallback)
-#   6. docker compose up -d  (applies migrations on collector startup)
-#   7. Post-update healthcheck (wait 2min, run the blocking readiness command)
-#   8. On healthcheck failure: invoke scripts/rollback.sh automatically
+#   3. REL-8 gate, BEFORE anything changes: refuse a commit that already failed
+#      its post-update check on this box, and pull CI's image for the commit
+#      (ghcr.io/…/netmon-collector:<sha>). No image: stay where we are and say so.
+#      A local build happens only when NETMON_ALLOW_LOCAL_BUILD=1 is set.
+#   4. Pre-update snapshot: pg_dump current DB to /var/lib/netmon/db-snapshots/
+#   5. Reset the checkout to the resolved target
+#   6. docker compose up -d --no-build  (applies migrations on collector startup)
+#   7. Post-update check: the blocking readiness command, then a real check-in
+#      with the dashboard
+#   8. Passed: the previous passing commit becomes the rollback anchor
+#      (last-known-good-sha), and older collector images are pruned.
+#      Failed: scripts/rollback.sh --to the last commit that passed, and the
+#      commit is remembered as failed on this box.
 #
 # Exit codes:
-#   0 — successful reconciliation/update, or successful auto-rollback
+#   0 — successful reconciliation/update, a refusal reported as skipped, or a
+#       successful auto-rollback
 #   1 — recoverable failure (network, git, docker, healthcheck) — try again next run
 #   2 — non-recoverable (working tree dirty, fast-forward not possible)
 
@@ -26,10 +35,16 @@ set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_DIR"
+# shellcheck source=../lib/update-common.sh
+. "$REPO_DIR/lib/update-common.sh"
+# --lock-held: this run was re-executed by an instance that holds the update lock
+# (selfheal_reclone), on the same fd 9. Only ever passed by this script itself.
+[[ "${1:-}" == "--lock-held" ]] && UPDATE_LOCK_HELD=1
 
-SHA_FILE="/var/lib/netmon/last-known-good-sha"
-CURRENT_SHA_FILE="/var/lib/netmon/current-sha"   # reported to the dashboard at check-in
-ENV_FILE="/etc/netmon/netmon.env"
+# State files (lib/update-common.sh): current-sha (the commit that last PASSED its
+# post-update check, reported at check-in), last-known-good-sha (the rollback
+# anchor), failed-shas, image-source.
+ENV_FILE="$NETMON_ENV_FILE"
 HEALTHCHECK_WAIT_SECONDS="${NETMON_HEALTHCHECK_WAIT:-120}"
 
 # The account netmon-update.service actually runs as. EVERY ownership decision
@@ -80,8 +95,8 @@ priv() {
 #   - UPDATE_LOG: a copy of this run's log under /var/log/netmon (a host<->container
 #     bind mount) so `collect-logs` can retrieve it without SSH.
 # Both live on bind mounts the collector container can read.
-RESULT_FILE="/var/lib/netmon/last-update-result"
-UPDATE_LOG="/var/log/netmon/auto-update.log"
+RESULT_FILE="$NETMON_STATE_DIR/last-update-result"
+UPDATE_LOG="${NETMON_UPDATE_LOG:-/var/log/netmon/auto-update.log}"
 
 # Record the terminal outcome for the dashboard. Driven by an EXIT trap so EVERY
 # exit path (including an unexpected set -e abort) reports something — the trap
@@ -89,11 +104,17 @@ UPDATE_LOG="/var/log/netmon/auto-update.log"
 # be unset at early exits (set -u), hence the :- defaults.
 RESULT_STATUS="failed"
 RESULT_REASON="update did not complete"
+# Set when this run never started (another update/refresh/rollback held the
+# lock): that run reports its own outcome, and ours must not overwrite it.
+SKIP_RESULT=0
 record_result() {
+    [[ "$SKIP_RESULT" -eq 1 ]] && return 0
     local at; at="$(date -Iseconds 2>/dev/null || echo unknown)"
     local from="${LOCAL:-}" to="${NEW_HEAD:-${LOCAL:-}}" chan="${UPDATE_CHANNEL:-stable}"
+    # REL-8: which kind of image the box runs after this run (ci | local-build).
+    local img; img="$(state_read "$IMAGE_SOURCE_FILE")"
     local json
-    json="{\"status\":\"${RESULT_STATUS}\",\"reason\":\"${RESULT_REASON}\",\"from\":\"${from:0:12}\",\"to\":\"${to:0:12}\",\"channel\":\"${chan:-stable}\",\"at\":\"${at}\"}"
+    json="{\"status\":\"${RESULT_STATUS}\",\"reason\":\"${RESULT_REASON}\",\"from\":\"${from:0:12}\",\"to\":\"${to:0:12}\",\"channel\":\"${chan:-stable}\",\"image\":\"${img}\",\"at\":\"${at}\"}"
     { printf '%s\n' "$json" >"$RESULT_FILE"; } 2>/dev/null \
         || { printf '%s\n' "$json" | sudo -n tee "$RESULT_FILE" >/dev/null 2>&1; } \
         || true
@@ -158,8 +179,8 @@ read_env() {
 # Persist the live commit SHA so the dashboard can show exactly which release a
 # box is on (release-channel rollout view). Best-effort.
 record_current_sha() {
-    sudo install -d -m 755 /var/lib/netmon 2>/dev/null || true
-    git rev-parse HEAD 2>/dev/null | sudo tee "$CURRENT_SHA_FILE" >/dev/null 2>&1 || true
+    sudo -n install -d -m 755 "$NETMON_STATE_DIR" 2>/dev/null || true
+    state_write "$CURRENT_SHA_STATE" "$(git rev-parse HEAD 2>/dev/null)" || true
 }
 
 # REL-3: persist the image tag compose should run, in the repo-root .env that
@@ -187,6 +208,23 @@ log() {
     # Mirror to the bind-mounted log so `collect-logs` can retrieve it (best-effort).
     { printf '%s\n' "$line" >>"$UPDATE_LOG"; } 2>/dev/null || true
 }
+
+# REL-8: one update, weekly refresh or rollback at a time. Taken before any
+# self-heal below, which already rewrites ownership and the checkout. A busy lock
+# means the other run is doing this job: skip quietly and leave its result alone.
+# A lock that cannot be opened at all is reported, and the run does not proceed:
+# unlocked, it could reset git under a running rollback.
+lock_rc=0
+update_lock_take 0 || lock_rc=$?
+if [[ "$lock_rc" -eq 1 ]]; then
+    log "another update, weekly refresh or rollback is running; skipping this run"
+    SKIP_RESULT=1
+    exit 0
+elif [[ "$lock_rc" -ne 0 ]]; then
+    log "FATAL: cannot open the update lock $UPDATE_LOCK_FILE; not updating this run"
+    RESULT_STATUS="failed"; RESULT_REASON="cannot open the update lock ${UPDATE_LOCK_FILE}; not updating"
+    exit 1
+fi
 
 # Source paths.sh so we can run ensure_paths after the git pull lands new
 # code. Migrating from the old in-repo layout to /etc/netmon + /var/lib/netmon
@@ -322,6 +360,10 @@ selfheal_reclone() {
     local url; url="$(git -C "$REPO_DIR" remote get-url origin 2>/dev/null || true)"
     [[ -z "$url" ]] && { log "self-heal: cannot read origin URL; not re-cloning"; return 1; }
     local parent; parent="$(dirname "$REPO_DIR")"
+    # The re-clone must not move the box: a fresh clone sits on main's tip, which
+    # may be a commit with no CI image, or newer than a hold or a pin. Come back
+    # to the commit the box runs; the re-executed run then decides as usual.
+    local was_on; was_on="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || true)"
     [[ -w "$parent" ]] || { log "self-heal: parent dir $parent not writable; can't re-clone (needs an admin chown)"; return 1; }
 
     local fresh="${REPO_DIR}.fresh.$$"
@@ -329,6 +371,11 @@ selfheal_reclone() {
     log "self-heal: re-cloning $url -> fresh tree for $SERVICE_USER"
     if ! git clone --quiet "$url" "$fresh"; then
         log "self-heal: fresh clone failed (registry/network?); leaving existing repo untouched"
+        rm -rf "$fresh" 2>/dev/null || true
+        return 1
+    fi
+    if is_full_sha "$was_on" && ! git -C "$fresh" -c advice.detachedHead=false checkout --quiet --detach "$was_on" 2>/dev/null; then
+        log "self-heal: the fresh clone does not have ${was_on:0:8}, the commit this box runs; discarding it"
         rm -rf "$fresh" 2>/dev/null || true
         return 1
     fi
@@ -359,8 +406,8 @@ selfheal_reclone() {
         return 1
     fi
     log "self-heal: re-clone complete (old repo saved at $aside); re-executing auto-update with fresh code"
-    export NETMON_RECLONED=1 NETMON_FORCE_REFRESH=1
-    exec "$REPO_DIR/scripts/auto-update.sh"
+    export NETMON_RECLONED=1
+    exec "$REPO_DIR/scripts/auto-update.sh" --lock-held
 }
 
 # A dirty working tree used to be an unconditional refusal ("we'd lose local
@@ -490,6 +537,28 @@ case "$UPDATE_CHANNEL" in
         ;;
 esac
 
+# REL-8: how a refusal is reported (used by the gate in step 3).
+PINNED=0
+[[ "${UPDATE_CHANNEL:-}" != "canary" && -n "${UPDATE_REF:-}" ]] && PINNED=1
+REFUSE_ESCALATE_DAYS="${NETMON_REFUSE_ESCALATE_DAYS:-3}"
+refuse() {   # refuse <reason>: stay on LOCAL and report
+    NEW_HEAD="$LOCAL"
+    local since days
+    since="$(refused_since)"
+    days=$(( ($(date +%s) - since) / 86400 ))
+    if [[ "$PINNED" -eq 1 ]]; then
+        RESULT_STATUS="failed"
+    elif (( days >= REFUSE_ESCALATE_DAYS )); then
+        # Amber for a night is "not ready yet"; amber for days is a stuck box.
+        RESULT_STATUS="failed"
+    else
+        RESULT_STATUS="skipped"
+    fi
+    RESULT_REASON="$1; staying on ${LOCAL:0:8}"
+    (( days >= 1 )) && RESULT_REASON+=" (refusing for ${days} day(s))"
+    log "REFUSED: $RESULT_REASON"
+    exit 0
+}
 # Reconcile image and container state even when Git is already current. This is
 # what lets the next timer run recover after a prior pull/build/recreate failure.
 TARGET_CHANGED=1
@@ -505,27 +574,108 @@ CHANGED=$(git diff --name-only "$LOCAL" "$REMOTE")
 log "files changed:"
 echo "$CHANGED" | while read -r f; do log "  $f"; done
 
-# REL-3: code changes ship IN the prebuilt image now, so we no longer decide
-# whether to build from the diff — we always pull the resolved tag (and fall
-# back to a local build only if the registry is unreachable). The container is
-# recreated automatically by `up -d` when the pulled image digest changes.
+# Code changes ship IN the CI image, so nothing here decides whether to build from
+# the diff. The container is recreated by `up -d` when the image changes.
 
 NEEDS_RECREATE=0
 if echo "$CHANGED" | grep -qE '^docker-compose\.yml$'; then
     NEEDS_RECREATE=1
 fi
 
-# 3. Pre-update snapshot. We want a fresh DB dump and a saved image tag
-# BEFORE we change anything so rollback has something to restore from.
-log "pre-update: saving rollback state"
+# A real check-in with the dashboard, the box's only line home. Run the way the
+# check-in timer runs it (inside its lock), but here, so the result is ours to
+# read: 0 = the dashboard answered. 10/11/12 also mean it answered, with work; 10
+# and 12 carry a pushed config the collector has already acknowledged, so it is
+# recreated here exactly as netmon-checkin.sh would, or it would run the old
+# settings while reporting the new version (R4-4). A queued host action (12) stays
+# queued for the next timer check-in; an update request (11) is this run. Nothing
+# here drains host actions or starts an update: netmon-checkin.sh would do both.
+CHECKIN_TRIES="${NETMON_POSTUPDATE_CHECKIN_TRIES:-3}"
+CHECKIN_RETRY_SECONDS="${NETMON_POSTUPDATE_CHECKIN_RETRY:-60}"
+#   0  the dashboard answered
+#   3  it answered with a pushed config, and the collector was recreated to load
+#      it: run the health check again before trusting the release
+#   1  no answer after CHECKIN_TRIES tries
+# Runs under the check-in lock this script holds (3a'), so it takes none itself.
+post_update_checkin() {
+    local what="${1:-post-update}" i rc
+    for (( i = 1; i <= CHECKIN_TRIES; i++ )); do
+        rc=0
+        timeout 600 docker compose exec -T collector python -m collector checkin >/dev/null 2>&1 9>&- 8>&- || rc=$?
+        case "$rc" in
+            0|11) log "  $what check-in reached the dashboard (rc=$rc)"; return 0 ;;
+            10|12)
+                log "  $what check-in reached the dashboard (rc=$rc); recreating the collector to load the pushed config"
+                timeout 300 docker compose up -d --no-build --force-recreate collector >/dev/null 2>&1 \
+                    || log "  WARN: recreate after the check-in failed; the next timer check-in retries it"
+                return 3 ;;
+        esac
+        log "  $what check-in attempt $i/$CHECKIN_TRIES failed (rc=$rc)"
+        (( i < CHECKIN_TRIES )) && sleep "$CHECKIN_RETRY_SECONDS"
+    done
+    return 1
+}
 
-# 3a. Save current SHA as the rollback target.
-if [[ "$TARGET_CHANGED" -eq 1 ]]; then
-    sudo install -d -m 755 /var/lib/netmon
-    echo "$LOCAL" | sudo tee "$SHA_FILE" >/dev/null
-    log "  saved current SHA $LOCAL as rollback target"
+# 3. REL-8 gate. Everything below changes the box; nothing above did. A commit
+# with no CI image (CI still running, CI red, or never published) or one that
+# already failed its post-update check here stops the run with the box untouched.
+# "Pinned" decides the status: a pin naming such a commit is an operator error the
+# dashboard should flag (failed); main's tip simply is not ready yet (skipped).
+if [[ "$TARGET_CHANGED" -eq 1 ]] && sha_failed_here "$REMOTE"; then
+    refuse "${REMOTE:0:8} failed its post-update check on this box ($(sha_failed_when "$REMOTE")); waiting for a newer release"
+fi
+
+IMAGE_SOURCE="ci"
+log "fetching CI image $(collector_image_ref "${IMAGE_TAG:0:12}")…"
+if ci_image_fetch "$IMAGE_TAG"; then
+    log "  CI image present for ${IMAGE_TAG:0:8}"
+elif local_build_allowed; then
+    IMAGE_SOURCE="local-build"
+    log "  no CI image (${IMAGE_FAIL_KIND}); NETMON_ALLOW_LOCAL_BUILD is set, so this box builds ${IMAGE_TAG:0:8} itself after the checkout moves"
+elif [[ "$IMAGE_FAIL_KIND" == "missing" ]]; then
+    refuse "no CI image published for ${REMOTE:0:8} (CI still running, failed, or the commit is not on main)"
 else
-    log "  preserving existing rollback target during reconciliation"
+    refuse "image registry unreachable, so the CI image for ${REMOTE:0:8} cannot be fetched (set NETMON_ALLOW_LOCAL_BUILD=1 on a box that can never reach ghcr.io)"
+fi
+
+# 3a. The rollback target is the last commit that PASSED its post-update check on
+# this box, not whatever HEAD was. current-sha is written only after a passed check
+# (both before and since REL-8), so while it equals HEAD, HEAD is that commit.
+# Otherwise fall back to the rollback anchor, and only then to HEAD itself.
+PREV_GOOD="$(state_read "$CURRENT_SHA_STATE")"
+if [[ "$PREV_GOOD" != "$LOCAL" ]]; then
+    anchor="$(state_read "$LKG_FILE")"
+    if is_full_sha "$anchor" && git cat-file -e "${anchor}^{commit}" 2>/dev/null; then
+        PREV_GOOD="$anchor"
+    else
+        PREV_GOOD="$LOCAL"
+    fi
+fi
+log "pre-update: rollback target is ${PREV_GOOD:0:8} (last commit that passed here)"
+
+# 3a'. Hold the check-in lock from here until the new release is verified, so the
+# timer's check-in cannot recreate the collector under the health check (lock order
+# is always update, then check-in). When netmon-checkin.sh itself ran this script
+# inline it already holds that lock (NETMON_CHECKIN_LOCKED), on a descriptor we
+# inherited.
+CHECKIN_LOCK_FILE="${NETMON_LOCK_DIR:-/run/lock}/netmon-checkin.lock"
+if [[ "${NETMON_CHECKIN_LOCKED:-}" != "1" ]] && command -v flock >/dev/null 2>&1; then
+    if { exec 8<"$CHECKIN_LOCK_FILE"; } 2>/dev/null; then
+        flock -w 600 8 || log "WARN: the check-in lock stayed busy for 10 minutes; verifying without it"
+    fi
+fi
+
+# 3a''. Baseline: can the release the box runs NOW reach the dashboard? If not, the
+# dashboard or the network is down tonight, and a failed post-update check-in would
+# say nothing about the new release: verify with the health check alone, and say so.
+CHECKIN_GATE=1
+if [[ "$TARGET_CHANGED" -eq 1 ]]; then
+    if CHECKIN_TRIES=1 post_update_checkin baseline; [[ $? -ne 1 ]]; then
+        log "pre-update: ${LOCAL:0:8} checks in, so the new release must too"
+    else
+        CHECKIN_GATE=0
+        log "pre-update: ${LOCAL:0:8} cannot check in either (dashboard or network down?); tonight the post-update check is the health check alone"
+    fi
 fi
 
 # 3b. pg_dump. Skip silently if the script isn't present (very old clones).
@@ -533,13 +683,15 @@ if [[ "$TARGET_CHANGED" -eq 1 && -x "$REPO_DIR/scripts/db-snapshot.sh" ]]; then
     log "  taking pre-update DB snapshot"
     if ! "$REPO_DIR/scripts/db-snapshot.sh" 2>&1 | while read -r ln; do log "    $ln"; done; then
         log "WARN: pre-update snapshot failed; rollback will lose any new DB state"
+        state_write "$NETMON_STATE_DIR/db-snapshots/latest.sha" "none" || true
+    else
+        # Which commit's schema the snapshot holds: rollback.sh restores it only
+        # onto that commit (a snapshot from another release would load one schema
+        # under the other's code).
+        state_write "$NETMON_STATE_DIR/db-snapshots/latest.sha" "$LOCAL" \
+            || log "WARN: could not tag the snapshot with ${LOCAL:0:8}; rollback will not restore it"
     fi
 fi
-
-# 3c. Rollback target = the immutable per-commit image tag :<LOCAL>. CI publishes
-# a :<sha> tag for every main commit, and the image is almost always still in the
-# local docker cache, so rollback.sh can restore it (pull or cached) without a
-# fragile local :previous tag. The SHA itself is already saved to $SHA_FILE above.
 
 # 4. Move to the resolved target (channel-aware). reset --hard is safe here: the
 # dirty-tree guard at the top already refused to run with local changes, and
@@ -573,17 +725,13 @@ if systemctl list-unit-files netmon-update.timer 2>/dev/null | grep -q netmon-up
     fi
 fi
 
-# 5. REL-3: pull the prebuilt image for the resolved tag. Fall back to a local
-# build only if the registry is unreachable (e.g. a school that blocks ghcr.io)
-# — the build is reliable again now that the Ookla install was removed.
-log "pulling collector image (ghcr.io/adoty-sbcss/netmon-collector:${IMAGE_TAG})"
-if NETMON_IMAGE_TAG="$IMAGE_TAG" docker compose pull collector >/dev/null 2>&1; then
-    log "  image pulled"
-else
-    log "WARN: image pull failed (registry unreachable?); building collector locally"
+# 5. The image. The CI image was fetched by the gate above; a box allowed to build
+# its own builds it now, from the checkout that just moved to the target.
+if [[ "$IMAGE_SOURCE" == "local-build" ]]; then
+    log "building collector ${IMAGE_TAG:0:8} locally (NETMON_ALLOW_LOCAL_BUILD)"
     if ! NETMON_IMAGE_TAG="$IMAGE_TAG" docker compose build --pull --quiet collector 2>&1 | while read -r ln; do log "  $ln"; done; then
-        log "ERROR: image pull AND local build both failed"
-        RESULT_STATUS="failed"; RESULT_REASON="image pull AND local build both failed (registry + build deps unreachable — egress filtering?)"
+        log "ERROR: local build failed"
+        RESULT_STATUS="failed"; RESULT_REASON="local build of ${IMAGE_TAG:0:8} failed (NETMON_ALLOW_LOCAL_BUILD box; build deps unreachable?)"
         exit 1
     fi
 fi
@@ -592,19 +740,59 @@ fi
 # must not leave future compose invocations pointing at an unavailable image.
 write_image_tag_env "$IMAGE_TAG"
 
-# 6. Bring containers up.
-COMPOSE_ARGS="up -d --remove-orphans"
+# 6. Bring containers up. --no-build: compose builds a missing image from the
+# `build:` stanza on its own, which would be exactly the un-CI'd image the gate
+# above exists to keep off the box.
+COMPOSE_ARGS="up -d --no-build --remove-orphans"
 if [[ $NEEDS_RECREATE -eq 1 ]]; then
-    COMPOSE_ARGS="up -d --force-recreate --remove-orphans"
+    COMPOSE_ARGS="up -d --no-build --force-recreate --remove-orphans"
 fi
-log "docker compose $COMPOSE_ARGS"
-if ! docker compose $COMPOSE_ARGS 2>&1 | while read -r ln; do log "  $ln"; done; then
-    log "ERROR: docker compose up failed — invoking rollback"
-    if [[ -x "$REPO_DIR/scripts/rollback.sh" ]]; then
-        "$REPO_DIR/scripts/rollback.sh" 2>&1 | while read -r ln; do log "  $ln"; done || true
+
+# Roll back to the last commit that passed here, and remember the one that did not.
+# blame=yes marks it failed outright; blame=if-checkin-works marks it only if the
+# rolled-back commit can check in (otherwise the dashboard or the network is down,
+# and the release is not what failed).
+roll_back() {   # roll_back <what failed> <blame>
+    local what="$1" blame="$2"
+    log "CRITICAL: $what after update ${LOCAL:0:8} -> ${NEW_HEAD:0:8}; rolling back to ${PREV_GOOD:0:8}"
+    if [[ "$TARGET_CHANGED" -eq 0 || "$NEW_HEAD" == "$PREV_GOOD" ]]; then
+        RESULT_STATUS="failed"; RESULT_REASON="$what on ${NEW_HEAD:0:8}, the release this box already runs; nothing older to roll back to"
+        exit 1
     fi
-    RESULT_STATUS="failed"; RESULT_REASON="docker compose up failed; attempted rollback"
-    exit 1
+    if [[ ! -x "$REPO_DIR/scripts/rollback.sh" ]]; then
+        log "FATAL: scripts/rollback.sh missing — box is stuck on ${NEW_HEAD:0:8}"
+        RESULT_STATUS="failed"; RESULT_REASON="$what after update to ${NEW_HEAD:0:8}; rollback.sh missing (box stuck on new build)"
+        exit 1
+    fi
+    local rb=0
+    timeout 1200 "$REPO_DIR/scripts/rollback.sh" --lock-held --to "$PREV_GOOD" 2>&1 | while read -r ln; do log "  $ln"; done || rb=$?
+    if [[ "$rb" -eq 3 ]]; then
+        RESULT_STATUS="failed"; RESULT_REASON="$what after update to ${NEW_HEAD:0:8}; rollback found the box already on ${PREV_GOOD:0:8}, so it is still broken"
+        exit 1
+    fi
+    if [[ "$rb" -ne 0 ]]; then
+        log "FATAL: auto-rollback also failed — manual intervention required"
+        RESULT_STATUS="failed"; RESULT_REASON="$what after update to ${NEW_HEAD:0:8}; auto-rollback to ${PREV_GOOD:0:8} ALSO failed (manual intervention needed)"
+        exit 1
+    fi
+    local note=""
+    if [[ "$blame" == "yes" ]]; then
+        mark_sha_failed "$NEW_HEAD" "$what"
+        note="; ${NEW_HEAD:0:8} will not be tried again on this box"
+    elif post_update_checkin after-rollback; [[ $? -ne 1 ]]; then
+        mark_sha_failed "$NEW_HEAD" "$what"
+        note="; ${PREV_GOOD:0:8} checks in, so ${NEW_HEAD:0:8} will not be tried again on this box"
+    else
+        note="; ${PREV_GOOD:0:8} cannot check in either (dashboard or network down?), so ${NEW_HEAD:0:8} will be retried"
+    fi
+    log "auto-rollback completed; box is back on ${PREV_GOOD:0:8}$note"
+    RESULT_STATUS="rolled_back"; RESULT_REASON="$what after update to ${NEW_HEAD:0:8}; auto-rolled-back to ${PREV_GOOD:0:8}$note"
+    exit 0
+}
+
+log "docker compose $COMPOSE_ARGS"
+if ! timeout 900 docker compose $COMPOSE_ARGS 2>&1 | while read -r ln; do log "  $ln"; done; then
+    roll_back "docker compose up failed" yes
 fi
 
 # Collector applies any pending db/migrations/*.sql at startup.
@@ -612,37 +800,50 @@ if echo "$CHANGED" | grep -q '^db/migrations/'; then
     log "new schema migrations included; collector will apply on startup"
 fi
 
-# 7. Post-update healthcheck. Wait HEALTHCHECK_WAIT_SECONDS for the collector
-# to settle, then run the blocking readiness command. If it fails, the release is broken —
-# auto-rollback to the saved SHA + :previous image + latest snapshot.
+# 7. Post-update check. Wait HEALTHCHECK_WAIT_SECONDS for the collector to settle,
+# run the blocking readiness command, then require a real check-in: a release
+# that is healthy locally but cannot reach the dashboard has cut the box off.
 log "post-update healthcheck: waiting ${HEALTHCHECK_WAIT_SECONDS}s for collector to settle"
 sleep "$HEALTHCHECK_WAIT_SECONDS"
 
-if docker compose exec -T collector python -m collector healthcheck --verbose >/dev/null 2>&1; then
-    record_current_sha
-    log "healthcheck passed; update complete at ${NEW_HEAD:0:8}"
-    RESULT_STATUS="ok"; RESULT_REASON="updated ${LOCAL:0:8} -> ${NEW_HEAD:0:8}; healthcheck passed"
-    exit 0
+healthy() { timeout 300 docker compose exec -T collector python -m collector healthcheck --verbose >/dev/null 2>&1; }
+if ! healthy; then
+    roll_back "post-update healthcheck failed" yes
 fi
-
-# Healthcheck failed.
-log "CRITICAL: post-update healthcheck failed — invoking auto-rollback"
-log "  failed update was ${LOCAL:0:8} -> ${NEW_HEAD:0:8}"
-log "  rollback target: ${LOCAL:0:8}"
-
-if [[ ! -x "$REPO_DIR/scripts/rollback.sh" ]]; then
-    log "FATAL: scripts/rollback.sh missing — box is stuck on ${NEW_HEAD:0:8}"
-    log "       manual recovery: git reset --hard $LOCAL && docker compose up -d --force-recreate"
-    RESULT_STATUS="failed"; RESULT_REASON="healthcheck failed after update to ${NEW_HEAD:0:8}; rollback.sh missing (box stuck on new build)"
-    exit 1
-fi
-
-if "$REPO_DIR/scripts/rollback.sh" 2>&1 | while read -r ln; do log "  $ln"; done; then
-    log "auto-rollback completed; box is back on ${LOCAL:0:8}"
-    RESULT_STATUS="rolled_back"; RESULT_REASON="healthcheck failed after update to ${NEW_HEAD:0:8}; auto-rolled-back to ${LOCAL:0:8}"
-    exit 0
+record_image_source
+IMAGE_SOURCE="$(state_read "$IMAGE_SOURCE_FILE")"; IMAGE_SOURCE="${IMAGE_SOURCE%% *}"
+VERIFIED_BY="healthcheck and check-in"
+if [[ "$CHECKIN_GATE" -eq 0 ]]; then
+    VERIFIED_BY="healthcheck only (the dashboard was unreachable before the update too)"
+    log "healthcheck passed; not gating on check-in tonight"
 else
-    log "FATAL: auto-rollback also failed — manual intervention required"
-    RESULT_STATUS="failed"; RESULT_REASON="healthcheck failed after update to ${NEW_HEAD:0:8}; auto-rollback ALSO failed (manual intervention needed)"
-    exit 1
+    log "healthcheck passed; checking in with the dashboard"
+    ci_rc=0
+    post_update_checkin || ci_rc=$?
+    if [[ "$ci_rc" -eq 1 ]]; then
+        roll_back "post-update check-in failed $CHECKIN_TRIES times" if-checkin-works
+    elif [[ "$ci_rc" -eq 3 ]]; then
+        log "re-running the health check on the recreated collector"
+        sleep 30
+        healthy || roll_back "healthcheck failed after loading the pushed config" yes
+    fi
 fi
+
+# 8. Passed. The commit the box ran before becomes the rollback anchor if it had
+# passed here too; then everything but this image and the anchor's is pruned.
+record_current_sha
+refused_clear
+if [[ "$PREV_GOOD" != "$NEW_HEAD" ]]; then
+    state_write "$LKG_FILE" "$PREV_GOOD" || log "WARN: could not record the rollback anchor"
+fi
+ANCHOR="$(state_read "$LKG_FILE")"
+pruned="$(prune_collector_images "$IMAGE_TAG" "$ANCHOR")"
+log "pruned ${pruned:-0} old collector image(s); kept ${IMAGE_TAG:0:8} and the rollback anchor ${ANCHOR:0:8}"
+log "update complete at ${NEW_HEAD:0:8} (${IMAGE_SOURCE} image)"
+RESULT_STATUS="ok"
+if [[ "$TARGET_CHANGED" -eq 1 ]]; then
+    RESULT_REASON="updated ${LOCAL:0:8} -> ${NEW_HEAD:0:8}; ${VERIFIED_BY} passed (${IMAGE_SOURCE} image)"
+else
+    RESULT_REASON="already on ${NEW_HEAD:0:8}; image and containers reconciled, ${VERIFIED_BY} passed (${IMAGE_SOURCE} image)"
+fi
+exit 0

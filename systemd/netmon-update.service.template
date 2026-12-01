@@ -14,7 +14,7 @@ Group=${USER}
 WorkingDirectory=${REPO_DIR}
 ExecStart=${REPO_DIR}/scripts/auto-update.sh
 # Don't kill the script if it takes a while (image rebuilds can be slow).
-TimeoutStartSec=30min
+TimeoutStartSec=60min
 # Catch all output in journal.
 StandardOutput=journal
 StandardError=journal
