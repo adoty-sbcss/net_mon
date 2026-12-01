@@ -49,14 +49,18 @@ def _funcs() -> str:
 
 
 def _intact(tmp_path: Path, snapshot: Path | None) -> bool:
-    target = snapshot if snapshot is not None else tmp_path / "missing.sql.gz"
+    # REL-8: rollback only restores a real timestamped dump (netmon_<stamp>.sql.gz)
+    # that latest.sql.gz resolves to, so the file under test carries that name.
+    target = tmp_path / "netmon_under_test.sql.gz"
+    if snapshot is not None:
+        target.write_bytes(snapshot.read_bytes())
     script = tmp_path / "gate.sh"
     script.write_text(
         "set -euo pipefail\n"
         "sudo() { return 1; }\n"  # no sudo: the direct read is all there is
         f'LATEST_SNAP="{target.as_posix()}"\n'
         + _funcs()
-        + '\nif snap_intact; then echo INTACT; else echo BAD; fi\n',
+        + '\nsnap_resolve\nif snap_intact; then echo INTACT; else echo BAD; fi\n',
         encoding="utf-8", newline="\n",
     )
     proc = subprocess.run([_bash(), script.as_posix()], capture_output=True, text=True)
@@ -134,3 +138,19 @@ def test_a_dump_that_pg_dump_never_finished_is_refused(tmp_path) -> None:
     # A snapshot taken while pg_dump was dying is a valid gzip of half a dump.
     half = DUMP[: len(DUMP) // 2]
     assert not _intact(tmp_path, _gz(tmp_path / "half.sql.gz", half))
+
+
+def test_a_snapshot_that_is_not_a_timestamped_dump_is_not_restored(tmp_path) -> None:
+    # REL-8: latest.sql.gz that resolves to anything but netmon_<stamp>.sql.gz
+    # pins no snapshot, so nothing is restored (never the symlink path itself).
+    other = _gz(tmp_path / "other.sql.gz", DUMP)
+    script = tmp_path / "pin.sh"
+    script.write_text(
+        "set -euo pipefail\nsudo() { return 1; }\n"
+        f'LATEST_SNAP="{other.as_posix()}"\n'
+        + _funcs()
+        + '\nsnap_resolve\nif snap_exists; then echo FOUND; else echo NONE; fi\n',
+        encoding="utf-8", newline="\n",
+    )
+    proc = subprocess.run([_bash(), script.as_posix()], capture_output=True, text=True)
+    assert proc.stdout.strip() == "NONE", proc.stdout + proc.stderr
