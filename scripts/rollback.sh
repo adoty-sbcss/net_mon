@@ -85,8 +85,9 @@ ensure_env_readable
 # the snapshot: a plain `[[ -e ]]` answers "no" for a directory it cannot search,
 # which would skip the DB restore and say only "no snapshot". So fall back to
 # sudo for both the test and the read.
-snap_exists() {
-    [[ -e "$LATEST_SNAP" ]] || sudo -n test -e "$LATEST_SNAP" 2>/dev/null
+snap_exists() {   # the file resolved by snap_resolve (one snapshot, start to finish)
+    [[ -n "$SNAP_FILE" ]] || snap_resolve
+    [[ -e "$SNAP_FILE" ]] || sudo -n test -e "$SNAP_FILE" 2>/dev/null
 }
 # latest.sql.gz is a symlink that db-snapshot.sh re-points. Resolve it ONCE to the
 # timestamped file it names and use that file for both the check and the restore:
@@ -226,7 +227,8 @@ elif snap_exists; then
         sleep 2
     done
 
-    snap_resolve
+    # SNAP_FILE was resolved ONCE, above, and its label checked: a snapshot taken
+    # since then is not the one that was checked, so it is not re-resolved here.
     log "restoring DB snapshot: $(basename "$SNAP_FILE")"
     # Reset the schema, then load, in ONE transaction. The plain pg_dump carries
     # no DROP statements, so loading it into the current (post-update) schema used
