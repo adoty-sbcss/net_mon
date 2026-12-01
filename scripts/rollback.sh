@@ -86,21 +86,26 @@ ensure_env_readable
 # which would skip the DB restore and say only "no snapshot". So fall back to
 # sudo for both the test and the read.
 snap_exists() {   # the file resolved by snap_resolve (one snapshot, start to finish)
-    [[ -n "$SNAP_FILE" ]] || snap_resolve
+    [[ -n "$SNAP_FILE" ]] || return 1
     [[ -e "$SNAP_FILE" ]] || sudo -n test -e "$SNAP_FILE" 2>/dev/null
 }
 # latest.sql.gz is a symlink that db-snapshot.sh re-points. Resolve it ONCE to the
-# timestamped file it names and use that file for both the check and the restore:
-# otherwise a snapshot taken in between could swap the file after it was checked.
-# (The timestamped file itself is never rewritten, and the newest one is never
-# pruned.) Falls back to the symlink path if it cannot be resolved.
+# timestamped file it names (netmon_<stamp>.sql.gz) and use exactly that file for
+# the label check, the integrity check and the restore. (The timestamped file is
+# never rewritten, and the newest one is never pruned.) If it cannot be pinned to
+# such a file, there is no snapshot to restore: never fall back to the symlink
+# path, which a snapshot taken meanwhile could re-point (REL-8 review).
 SNAP_FILE=""
 snap_resolve() {
-    SNAP_FILE="$(readlink -f "$LATEST_SNAP" 2>/dev/null || sudo -n readlink -f "$LATEST_SNAP" 2>/dev/null || true)"
-    [[ -n "$SNAP_FILE" ]] || SNAP_FILE="$LATEST_SNAP"
+    local f
+    f="$(readlink -f "$LATEST_SNAP" 2>/dev/null || sudo -n readlink -f "$LATEST_SNAP" 2>/dev/null || true)"
+    case "$(basename "${f:-x}")" in
+        netmon_*.sql.gz) SNAP_FILE="$f" ;;
+        *) SNAP_FILE="" ;;
+    esac
 }
 snap_cat() {
-    [[ -n "$SNAP_FILE" ]] || snap_resolve
+    [[ -n "$SNAP_FILE" ]] || return 1
     if [[ -r "$SNAP_FILE" ]]; then
         gunzip -c "$SNAP_FILE"
     else

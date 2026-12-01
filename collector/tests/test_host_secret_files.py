@@ -85,14 +85,17 @@ def test_rollback_can_find_a_snapshot_it_cannot_read_directly() -> None:
     # The directory is 0700: a rollback run by another account must not read
     # "cannot search this directory" as "there is no snapshot" and skip the restore.
     code = _code(ROLLBACK)
-    assert "if snap_exists; then" in code
-    assert '[[ -e "$LATEST_SNAP" ]] || sudo -n test -e "$LATEST_SNAP"' in code
+    assert "elif snap_exists; then" in code
+    # REL-8: the existence check is on the file resolved once (snap_resolve), the
+    # same one whose label was checked and that is restored.
+    assert '[[ -e "$SNAP_FILE" ]] || sudo -n test -e "$SNAP_FILE"' in code
     assert 'sudo -n gunzip -c "$SNAP_FILE"' in code
     assert code.count('gunzip -c "$SNAP_FILE"') == 2  # direct + sudo, both in snap_cat
     # The symlink is resolved once, before the check, so the file that is checked
     # is the file that is restored.
     assert "gunzip -c \"$LATEST_SNAP\"" not in code
-    assert code.index("\n    snap_resolve\n") < code.index("if ! snap_intact; then")
+    assert code.index("\nsnap_resolve\n") < code.index("elif snap_exists; then") < code.index("if ! snap_intact; then")
+    assert "\n    snap_resolve\n" not in code  # never re-resolved after the label check (REL-8)
 
 
 def test_rollback_checks_the_snapshot_is_whole_before_dropping_anything() -> None:

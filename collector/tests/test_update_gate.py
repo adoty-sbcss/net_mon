@@ -134,7 +134,7 @@ def box(tmp_path: Path) -> dict:
         p.chmod(p.stat().st_mode | stat.S_IEXEC)
     (root / "docker-compose.yml").write_text("services: {}\n")
     (root / ".gitignore").write_text(".env\n")
-    _git(root, "init", "-q")
+    _git(root, "init", "-q", "-b", "main")   # CI runners default to "master"
     _git(root, "add", "-A")
     _git(root, "commit", "-q", "-m", "A")
     a = _git(root, "rev-parse", "HEAD")
