@@ -55,8 +55,8 @@ lifecycle_rollback() {
 lifecycle_quick_rebuild() {
     echo ""
     printf '%s== Quick rebuild ==%s\n' "$C_HEAD" "$C_OFF"
-    echo "Stops containers, removes the collector image, rebuilds from current"
-    echo "source, brings everything back up. Preserves:"
+    echo "Fetches the CI image for the commit this box runs (builds it only when"
+    echo "NETMON_ALLOW_LOCAL_BUILD=1), then recreates the containers. Preserves:"
     echo "  - /etc/netmon/netmon.env (dashboard enrollment, identity, settings)"
     echo "  - postgres volume (all scan history)"
     echo "  - /var/log/netmon/ (audit + collector logs)"
@@ -69,14 +69,24 @@ lifecycle_quick_rebuild() {
         echo "(cancelled)"
         return 1
     fi
-    printf '%s==>%s stopping containers...\n' "$C_INFO" "$C_OFF"
+    # shellcheck source=update-common.sh
+    . "$(dirname "${BASH_SOURCE[0]}")/update-common.sh"
+    local tag
+    tag="$(image_tag_from_env .)"
+    [[ -n "$tag" ]] || tag="$(git rev-parse HEAD)"
+    printf '%s==>%s fetching collector image :%s...\n' "$C_INFO" "$C_OFF" "${tag:0:12}"
+    # The image comes first: nothing is stopped until there is one to start.
+    if ! ci_image_fetch "$tag"; then
+        if local_build_allowed; then
+            NETMON_IMAGE_TAG="$tag" _dc build --pull collector || return 1
+        else
+            printf 'No CI image for %s (%s) and this box may not build its own.\n' "${tag:0:12}" "$IMAGE_FAIL_KIND"
+            return 1
+        fi
+    fi
+    printf '%s==>%s recreating containers...\n' "$C_INFO" "$C_OFF"
     _dc down
-    printf '%s==>%s removing collector image...\n' "$C_INFO" "$C_OFF"
-    docker image rm netmon/collector:latest 2>/dev/null || true
-    printf '%s==>%s rebuilding from current source...\n' "$C_INFO" "$C_OFF"
-    _dc build --pull collector
-    printf '%s==>%s starting containers...\n' "$C_INFO" "$C_OFF"
-    _dc up -d
+    NETMON_IMAGE_TAG="$tag" _dc up -d --no-build
     printf '%s  ok%s rebuild complete\n' "$C_OK" "$C_OFF"
 }
 

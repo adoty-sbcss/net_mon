@@ -78,9 +78,9 @@ The sensor needs outbound access to these. Nothing else is contacted by default.
 | Your NetMon dashboard (HTTPS) | Enrollment, check-in, command results, measurement results. Authenticated with a per-sensor bearer token. | Check-in every 3 min; console poll every 30 s |
 | Azure Blob Storage (HTTPS) | The hourly bundle is uploaded to a short-lived, write-only URL the dashboard issues for that one file. | Hourly |
 | The dashboard's console broker (WebSocket over TLS — `wss://` only; a plain `ws://` broker is refused) | Only while a dashboard operator has a remote console session open. | On demand |
-| `github.com` | Nightly code update from this repository. | 03:00 nightly, plus a weekly refresh |
-| `ghcr.io` | The prebuilt collector image. | With each update |
-| Docker Hub, Debian mirrors, PyPI, `wireshark.org` | Base images and packages when the image is built locally — the weekly refresh, and the fallback when the prebuilt image cannot be pulled. | Weekly |
+| `github.com` | Nightly code update from this repository. | 03:00 nightly |
+| `ghcr.io` | The collector image CI built for the commit being installed. A box that cannot reach it does not update (unless it is set to build its own). | With each update |
+| Docker Hub, Debian mirrors, PyPI, `wireshark.org` | Only on a box set to build its own image (`NETMON_ALLOW_LOCAL_BUILD=1`), and the weekly Postgres image pull from Docker Hub. | Weekly |
 | Ubuntu package mirrors | OS packages at install; unattended security updates afterwards. | Ongoing |
 | `1.1.1.1`, `8.8.8.8` (ICMP) | Internet latency and loss. A 5-second voice-quality stream marked DSCP EF also goes to the gateway and `1.1.1.1`. | Every check-in |
 | `1.1.1.1`, `8.8.8.8`, `9.9.9.9` (DNS) | DNS health: a few public names and one deliberately non-existent name. | Every scan |
@@ -234,9 +234,16 @@ your own data-classification and student-privacy obligations.
 
   The channel is a dashboard-managed setting, so set it there; the dashboard
   operator can change it. The weekly refresh (`scripts/weekly-deep-refresh.sh`)
-  honours the channel: on `hold`, or with a pinned commit, it rebuilds the
-  commit already checked out (fresh OS and Python packages, same sensor code)
-  and does not pull `main`.
+  never changes the code the box runs.
+- A box installs only an image CI published for that exact commit. If there is
+  none yet (CI still running or failed), or the registry cannot be reached, it
+  stays where it is and reports the update as skipped (failed after three days,
+  or at once for a pinned commit). `NETMON_ALLOW_LOCAL_BUILD=1` in
+  `/etc/netmon/netmon.env` lets a box that cannot reach `ghcr.io` build its own;
+  the box reports which kind of image it runs.
+- After an update the box must pass its health check and check in with the
+  dashboard. If not, it rolls back to the last commit that passed on it, and a
+  commit that fails twice within a week is not tried again on that box.
 - `scripts/install-auto-update.sh --uninstall` removes all scheduled jobs.
 
 ## 9. Reducing the footprint

@@ -33,7 +33,7 @@ def test_current_sha_is_recorded_only_after_healthcheck_passes() -> None:
 
 def test_current_source_still_reconciles_image_and_container() -> None:
     current_block_start = UPDATER.index('if [[ "$LOCAL" == "$REMOTE" ]]')
-    pull = UPDATER.index("docker compose pull collector")
+    pull = UPDATER.index('if ci_image_fetch "$IMAGE_TAG"; then')
     current_block = UPDATER[current_block_start:pull]
 
     assert "reconciling image and container state" in current_block
@@ -52,13 +52,15 @@ def test_all_update_channels_select_immutable_commit_image() -> None:
 
 
 def test_image_tag_is_persisted_only_after_pull_or_build() -> None:
-    pull = UPDATER.index("docker compose pull collector")
-    build = UPDATER.index("docker compose build", pull)
+    # REL-8: the CI image is fetched by the gate BEFORE git moves; a local build
+    # (allowed boxes only) happens after the checkout moved; then the tag is saved.
+    pull = UPDATER.index('if ci_image_fetch "$IMAGE_TAG"; then')
+    reset = UPDATER.index('git reset --hard --quiet "$REMOTE"')
+    build = UPDATER.index('NETMON_IMAGE_TAG="$IMAGE_TAG" docker compose build', reset)
     persist = UPDATER.index('write_image_tag_env "$IMAGE_TAG"')
 
-    assert pull < build < persist
-    assert 'NETMON_IMAGE_TAG="$IMAGE_TAG" docker compose pull' in UPDATER
-    assert 'NETMON_IMAGE_TAG="$IMAGE_TAG" docker compose build' in UPDATER
+    assert pull < reset < build < persist
+    assert "docker compose pull collector" not in UPDATER
 
 
 def test_ci_publishes_immutable_image_only_after_main_ci_passes() -> None:
@@ -81,7 +83,7 @@ def test_updater_self_heals_unreadable_env_before_any_compose_use() -> None:
     assert call > define
     assert call < UPDATER.index("read_env NETMON_UPDATE_CHANNEL")
     assert call < UPDATER.index("db-snapshot.sh")
-    assert call < UPDATER.index("docker compose pull collector")
+    assert call < UPDATER.index('if ci_image_fetch "$IMAGE_TAG"; then')
     assert call < UPDATER.index("docker compose $COMPOSE_ARGS")
 
 

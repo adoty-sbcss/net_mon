@@ -1,116 +1,112 @@
 #!/usr/bin/env bash
-# weekly-deep-refresh.sh — force a full rebuild that re-fetches apt and pip
-# packages, picking up security patches that aren't in the cached layers.
+# weekly-deep-refresh.sh — weekly housekeeping for the images a box runs.
+# Runs weekly via netmon-deep-refresh.timer; safe to run by hand.
 #
-# auto-update.sh runs nightly and uses --pull to refresh the base image, but
-# the apt-get and pip-install layers stay cached as long as their inputs
-# (Dockerfile + pyproject.toml) don't change. That means a CVE in nmap or
-# paramiko doesn't reach us unless we --no-cache rebuild.
+# REL-8 (suite review R4-3): this used to be a second, ungated deploy path — git
+# pull, an on-box `build --pull --no-cache` with unpinned dependencies, a
+# force-recreate, no health check and no rollback. Now it changes no code:
 #
-# This script does that, and runs weekly via netmon-deep-refresh.timer.
+#   1. Takes the update lock shared with auto-update.sh and rollback.sh.
+#   2. Pulls and applies the current postgres:16-alpine (Alpine and 16.x patch
+#      releases; `up -d` recreates only if the digest changed).
+#   3. On a box with NETMON_ALLOW_LOCAL_BUILD=1 only: rebuilds the collector for
+#      the commit it already runs (--pull --no-cache), keeping the previous image
+#      under a :pre-refresh tag as the way back.
+#   4. Runs the post-update health check, re-records which image runs, and prunes
+#      collector images other than the current one and the rollback anchor.
+#
+# Every line also goes to /var/log/netmon/auto-update.log, which the dashboard's
+# Collect logs retrieves. On a CI-image box the collector image is immutable
+# (:<sha>), so base-image patches arrive with the next released commit, not here.
 
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_DIR"
+# shellcheck source=../lib/update-common.sh
+. "$REPO_DIR/lib/update-common.sh"
 
+UPDATE_LOG="${NETMON_UPDATE_LOG:-/var/log/netmon/auto-update.log}"
 LOG_TAG="netmon-deep-refresh"
 log() {
     local msg="$*"
     if command -v logger >/dev/null 2>&1; then
         logger -t "$LOG_TAG" "$msg"
     fi
-    printf '[%s] %s\n' "$(date -Iseconds)" "$msg"
+    local line; line="[$(date -Iseconds)] [weekly refresh] $msg"
+    printf '%s\n' "$line"
+    { printf '%s\n' "$line" >>"$UPDATE_LOG"; } 2>/dev/null || true
 }
 
-log "starting weekly deep refresh"
-
-# Which commit this box runs is auto-update.sh's decision, made from the update
-# channel. This script used to `git pull origin main` unconditionally, which
-# moved a held or pinned box onto main once a week. So read the channel first,
-# and pull only when the box is one that follows main anyway.
-#
-# channel_follows_main answers "may this run pull main?". It must fail CLOSED:
-# if the env file is there but cannot be read, the channel is unknown, and an
-# unknown channel is treated as a hold rather than as "no hold set".
-ENV_FILE="/etc/netmon/netmon.env"
-CHANNEL_NOTE=""
-read_env_file() {
-    if [[ -r "$ENV_FILE" ]]; then
-        cat "$ENV_FILE"
-    elif sudo -n true 2>/dev/null; then
-        if sudo -n test -e "$ENV_FILE"; then sudo -n cat "$ENV_FILE"; fi
-    elif [[ -e "$ENV_FILE" || ! -x "$(dirname "$ENV_FILE")" ]]; then
-        return 1    # present (or its directory is closed to us) and no sudo
-    fi
-}
-env_value() {  # last assignment of KEY in the text on stdin, unquoted
-    { grep -E "^$1=" || true; } | tail -1 | cut -d= -f2- | tr -d "\"'[:space:]"
-}
-channel_follows_main() {
-    local env_text channel ref
-    if ! env_text="$(read_env_file)"; then
-        CHANNEL_NOTE="cannot read $ENV_FILE to learn the update channel"
-        return 1
-    fi
-    channel="$(printf '%s\n' "$env_text" | env_value NETMON_UPDATE_CHANNEL | tr '[:upper:]' '[:lower:]')"
-    ref="$(printf '%s\n' "$env_text" | env_value NETMON_UPDATE_REF)"
-    if [[ "$channel" == "hold" ]]; then
-        CHANNEL_NOTE="update channel=hold"
-        return 1
-    fi
-    # Mirrors auto-update.sh: canary ignores a pin; every other channel honours it.
-    if [[ "$channel" != "canary" && -n "$ref" ]]; then
-        CHANNEL_NOTE="pinned release (NETMON_UPDATE_REF is set)"
-        return 1
-    fi
-    return 0
-}
-
-# Pull the latest code first so we rebuild against current source.
-if ! channel_follows_main; then
-    log "$CHANNEL_NOTE; rebuilding the commit already checked out ($(git rev-parse --short HEAD 2>/dev/null || echo unknown)) without git pull"
-elif [[ -n "$(git status --porcelain)" ]]; then
-    log "WARN: working tree dirty; building current state without git pull"
-else
-    if git fetch --quiet origin main 2>/dev/null; then
-        if ! git pull --ff-only --quiet origin main; then
-            log "WARN: ff-only pull failed; building current HEAD"
-        fi
-    else
-        log "WARN: git fetch failed; building current HEAD"
-    fi
+lock_rc=0
+update_lock_take 1800 || lock_rc=$?
+if [[ "$lock_rc" -eq 1 ]]; then
+    log "an update or rollback held the update lock for 30 minutes; skipping this week's refresh"
+    exit 0
+elif [[ "$lock_rc" -ne 0 ]]; then
+    log "ERROR: cannot open the update lock $UPDATE_LOCK_FILE; skipping this week's refresh"
+    exit 1
 fi
 
-# Update the Postgres image too. The collector image we build ourselves, but
-# postgres:16-alpine is a pulled tag that `up -d` never re-fetches once present,
-# so Alpine CVEs and Postgres 16.x patch releases would otherwise never land.
-# `pull` grabs the current 16-alpine; `up -d postgres` only recreates if the
-# image digest actually changed (brief DB blip, data persists on the volume).
-log "pulling latest postgres image"
-if ! docker compose pull postgres 2>&1 | while read -r ln; do log "  $ln"; done; then
-    log "WARN: postgres image pull failed; continuing with current image"
+HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+TAG="$(image_tag_from_env "$REPO_DIR")"
+[[ -n "$TAG" ]] || TAG="$HEAD_SHA"
+log "starting; the box runs ${HEAD_SHA:0:8} (image :${TAG:0:12}); no code changes here"
+
+log "pulling the current postgres image"
+if ! timeout 600 docker compose pull postgres 2>&1 | while read -r ln; do log "  $ln"; done; then
+    log "WARN: postgres image pull failed; continuing with the current image"
 else
-    log "applying postgres image (recreates only if the digest changed)"
-    if ! docker compose up -d postgres 2>&1 | while read -r ln; do log "  $ln"; done; then
+    log "applying the postgres image (recreates only if the digest changed)"
+    if ! timeout 300 docker compose up -d --no-build postgres 2>&1 | while read -r ln; do log "  $ln"; done; then
         log "WARN: postgres up -d reported errors"
     fi
 fi
 
-log "running: docker compose build --pull --no-cache collector"
-if ! docker compose build --pull --no-cache collector 2>&1 | while read -r ln; do log "  $ln"; done; then
-    log "ERROR: deep rebuild failed"
-    exit 1
+if local_build_allowed; then
+    ref="$(collector_image_ref "$TAG")"
+    docker image tag "$ref" "$NETMON_COLLECTOR_IMAGE:pre-refresh" 2>/dev/null || true
+    log "NETMON_ALLOW_LOCAL_BUILD: rebuilding collector :${TAG:0:12} with fresh packages (previous image kept as :pre-refresh)"
+    if ! NETMON_IMAGE_TAG="$TAG" timeout 1800 docker compose build --pull --no-cache collector 2>&1 | while read -r ln; do log "  $ln"; done; then
+        log "ERROR: rebuild failed; the collector keeps running its current image"
+        exit 1
+    fi
+    if ! timeout 300 docker compose up -d --no-build --force-recreate collector 2>&1 | while read -r ln; do log "  $ln"; done; then
+        log "ERROR: restart on the rebuilt image failed"
+        exit 1
+    fi
+    sleep "${NETMON_HEALTHCHECK_WAIT:-120}"
 fi
 
-log "restarting collector with fresh image"
-if ! docker compose up -d --force-recreate collector 2>&1 | while read -r ln; do log "  $ln"; done; then
-    log "ERROR: restart failed"
-    exit 1
+# A recreated postgres takes a moment, so the check is retried before it fails.
+healthy_now() {
+    local i
+    for i in 1 2 3 4; do
+        timeout 300 docker compose exec -T collector python -m collector healthcheck --verbose >/dev/null 2>&1 && return 0
+        sleep "${NETMON_REFRESH_HEALTH_WAIT:-30}"
+    done
+    return 1
+}
+if healthy_now; then
+    log "health check passed"
+    HEALTH=ok
+else
+    HEALTH=failed
+    log "ERROR: health check FAILED after the refresh"
+    if local_build_allowed && docker image inspect "$NETMON_COLLECTOR_IMAGE:pre-refresh" >/dev/null 2>&1; then
+        log "restoring the pre-refresh collector image"
+        docker image tag "$NETMON_COLLECTOR_IMAGE:pre-refresh" "$(collector_image_ref "$TAG")" 2>/dev/null || true
+        timeout 300 docker compose up -d --no-build --force-recreate collector >/dev/null 2>&1 || log "ERROR: restoring the previous image failed"
+    fi
 fi
+record_image_source
+log "running image: $(state_read "$IMAGE_SOURCE_FILE")"
 
-# Apt-style image cleanup: dangling images can accumulate after --no-cache rebuilds.
-log "pruning dangling images"
-docker image prune -f >/dev/null 2>&1 || true
-
-log "deep refresh complete"
+if [[ "$HEALTH" == ok ]]; then
+    docker image rm "$NETMON_COLLECTOR_IMAGE:pre-refresh" >/dev/null 2>&1 || true
+    pruned="$(prune_collector_images "$TAG" "$(state_read "$LKG_FILE")")"
+    log "pruned ${pruned:-0} old collector image(s)"
+    log "weekly refresh complete"
+    exit 0
+fi
+exit 1

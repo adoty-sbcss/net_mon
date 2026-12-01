@@ -2549,6 +2549,18 @@ def _last_update() -> dict | None:
         return None
 
 
+def _image_source() -> str | None:
+    """Which kind of collector image the box runs (REL-8), written by the host
+    scripts from the running container: "ci sha256:<digest>" for an image pulled
+    from the registry, "local-build" for one built on the box (allowed only with
+    NETMON_ALLOW_LOCAL_BUILD=1). Best-effort; None when the file is absent."""
+    try:
+        v = Path("/var/lib/netmon/image-source").read_text().strip()
+        return v[:120] or None
+    except Exception:
+        return None
+
+
 def _last_host_action() -> dict | None:
     """Outcome of the last HOST-LEVEL action (apply-vlan / restart / reboot / …),
     written by scripts/host-action.sh to a bind-mounted file (action/status/reason/at).
@@ -2760,6 +2772,7 @@ def run_checkin() -> int:
             # Outcome of the last host-side auto-update (so a failed update is
             # visible on the dashboard instead of fire-and-forget).
             "lastUpdate": _last_update(),
+            "imageSource": _image_source(),
             # Outcome of the last host-level action (apply-vlan / restart / …) so a
             # failed VLAN apply is visible on the dashboard, not just the box journal.
             "lastHostAction": _last_host_action(),

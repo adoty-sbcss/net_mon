@@ -110,8 +110,8 @@ image_staleness_warning() {
     code_epoch="$(git log -1 --format=%ct -- collector 2>/dev/null || echo 0)"
     if [[ "$img_epoch" -gt 0 && "$code_epoch" -gt 0 && "$code_epoch" -gt "$img_epoch" ]]; then
         printf '%s!! collector image is OLDER than the checked-out collector code%s\n' "$C_WARN" "$C_OFF"
-        printf '   The running container is missing recent changes. Rebuild with:\n'
-        printf '     docker compose build collector && docker compose up -d collector\n'
+        printf '   The running container is missing recent changes. Fetch the CI image and recreate:\n'
+        printf '     ./netmon quick-rebuild   (builds on the box only with NETMON_ALLOW_LOCAL_BUILD=1)\n'
         printf '   (or let the nightly auto-update handle it)\n'
     fi
 }

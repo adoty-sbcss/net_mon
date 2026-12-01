@@ -21,7 +21,7 @@ Shell scripts must pass `bash -n`.
 - **Public repo** — no secrets, and no tenant identifiers (addresses, hostnames, district names). Box config lives in `/etc/netmon/` (0600); `config/provisioning.env` is git-ignored.
 
 ## Deploy
-Push `main` → CI → `build-collector` publishes the `:stable` image → fleet auto-updates nightly (`scripts/auto-update.sh`: git pull, image pull, recreate, 120 s health check, rollback on failure). A failed build does not move `:stable`, so a broken build cannot reach the fleet. Script-only changes ride the git pull.
+Push `main` → CI → `build-collector` publishes the immutable `:<sha>` image (and moves `:stable`/`:canary`) → fleet auto-updates nightly (`scripts/auto-update.sh`). Since REL-8 a box moves to a commit only if CI published that commit's image: it fetches `:<sha>` **before** touching git, refuses (and reports) a commit with no image or one that failed twice on that box, starts with `--no-build`, then needs the health check AND a real check-in (unless the box could not check in before the update either) before the previous passing commit becomes the rollback anchor. A failure rolls back to the last commit that passed. Builds on the box only with `NETMON_ALLOW_LOCAL_BUILD=1`. Update, weekly refresh and rollback share one lock (`lib/update-common.sh`). Script-only changes ride the git reset to the gated commit.
 
 ## Definition of done
 A green CI run and a published `:stable` are not a deployed change, and this sensor's characteristic bug is something quietly doing nothing. Work is done when it has **run on the designated verification sensor** and the output has been read:

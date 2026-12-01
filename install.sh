@@ -123,18 +123,29 @@ echo ""
 # only if the registry is unreachable (e.g. a school that blocks ghcr.io) — the
 # build is reliable again now that the Ookla install was removed.
 log "Fetching the collector image..."
-if dc pull collector; then
-    ok "pulled prebuilt collector image"
-else
-    log "Image pull failed (registry unreachable?); building locally (a few minutes)..."
+# REL-8: CI's image only; a local build only with NETMON_ALLOW_LOCAL_BUILD=1 (a
+# site that cannot reach ghcr.io). `docker compose pull` on a service that also has
+# `build:` can report success without an image, so ask docker directly.
+# shellcheck source=lib/update-common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib/update-common.sh"
+FIRST_TAG="$(image_tag_from_env .)"
+FIRST_TAG="${FIRST_TAG:-stable}"
+if ci_image_fetch "$FIRST_TAG"; then
+    log "pulled the CI collector image :${FIRST_TAG:0:12}"
+elif local_build_allowed; then
+    log "No CI image (${IMAGE_FAIL_KIND}); NETMON_ALLOW_LOCAL_BUILD is set, building locally (a few minutes)..."
     dc build
+else
+    echo "ERROR: cannot fetch the collector image ${NETMON_COLLECTOR_IMAGE}:${FIRST_TAG} (${IMAGE_FAIL_KIND})." >&2
+    echo "       Allow this box to reach ghcr.io, or re-run with NETMON_ALLOW_LOCAL_BUILD=1 to build it here." >&2
+    exit 1
 fi
 log "Starting containers..."
 # --force-recreate so a RE-RUN after a config change actually reloads the env
 # file. docker compose only injects netmon.env at container-create time, so a
 # plain `up -d` on an existing container keeps the old env (this is how a box
 # can end up enrolled but with uploads still disabled).
-dc up -d --force-recreate
+dc up -d --no-build --force-recreate
 log "Waiting for the collector to come up..."
 for _ in $(seq 1 15); do
     if dc exec -T collector python -m collector --version >/dev/null 2>&1; then

@@ -8,7 +8,9 @@
 # Checks:
 #   1. Disk hygiene: delete bundles + log files > N days old.
 #                    Uploaded bundles go first; un-uploaded only if disk pressure.
-#   2. Disk pressure: if /var/lib/netmon usage > 85%, emergency pass that
+#   2. Disk pressure: first a database-free pass (old DB snapshots, then old
+#                    collector images + build cache; REL-8), then, if
+#                    /var/lib/netmon usage > 85%, an emergency pass that
 #                    deletes ALL uploaded bundles regardless of age.
 #   3. Upload stall:  if no successful bundle upload in 6h AND there are
 #                    pending bundles, restart the collector + log to syslog.
@@ -99,6 +101,53 @@ disk_pct() {
     df --output=pcent "$1" 2>/dev/null | tail -1 | tr -d ' %'
 }
 
+# REL-8 (suite review R4-7): a cleanup that needs no database. The bundle cleanup
+# below asks Postgres which bundles were uploaded, and a full disk is what takes
+# Postgres (and then dockerd) down, so under pressure this runs first: files,
+# then docker. Measures both / and docker's own root.
+free_disk_without_db() {
+    local root pct worst=0 p
+    root="$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker)"
+    for p in / "$root" /var/lib/netmon; do
+        [[ -e "$p" ]] || continue
+        pct="$(disk_pct "$p")"
+        [[ "$pct" =~ ^[0-9]+$ ]] && (( pct > worst )) && worst="$pct"
+    done
+    (( worst >= DISK_PRESSURE_PCT )) || return 0
+    log "DISK PRESSURE: ${worst}% used (threshold ${DISK_PRESSURE_PCT}%) — database-free cleanup"
+
+    # Files first: DB snapshots beyond the newest two (they hold the whole DB).
+    local snaps n=0 f
+    snaps="$(ls -1t /var/lib/netmon/db-snapshots/netmon_*.sql.gz 2>/dev/null || sudo -n ls -1t /var/lib/netmon/db-snapshots/netmon_*.sql.gz 2>/dev/null || true)"
+    while IFS= read -r f; do
+        [[ -n "$f" ]] || continue
+        rm -f "$f" 2>/dev/null || sudo -n rm -f "$f" 2>/dev/null || continue
+        n=$((n + 1))
+    done < <(printf '%s\n' "$snaps" | tail -n +3)
+    (( n > 0 )) && log "  removed $n old DB snapshot(s), kept the newest 2"
+
+    # Docker: never while an update, refresh or rollback runs (an image it just
+    # pulled is not yet the current one), and never the running image or the
+    # rollback anchor.
+    # The prune HOLDS the update lock (taken without waiting) for as long as it
+    # runs, so an update cannot start pulling in the middle of it.
+    local removed=""
+    if [[ -f "$REPO_DIR/lib/update-common.sh" ]]; then
+        removed="$(
+            . "$REPO_DIR/lib/update-common.sh"
+            update_lock_take 0 || exit 0
+            prune_collector_images "$(image_tag_from_env "$REPO_DIR")" "$(state_read "$LKG_FILE")"
+            _docker builder prune -f >/dev/null 2>&1 || true
+        )"
+    fi
+    if [[ -n "$removed" ]]; then
+        log "  pruned $removed old collector image(s) and the build cache"
+    else
+        log "  an update, refresh or rollback is running (or the update lock is unavailable); image prune left for the next pass"
+    fi
+    ACTIONS=$((ACTIONS + 1))
+}
+
 emergency_cleanup_if_pressured() {
     [[ -d "$BUNDLES_DIR" ]] || return 0
     local pct
@@ -178,6 +227,7 @@ check_db_stall() {
 
 prune_old_uploaded
 prune_old_logs
+free_disk_without_db
 emergency_cleanup_if_pressured
 check_upload_stall
 check_db_stall

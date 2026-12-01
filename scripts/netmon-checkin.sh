@@ -81,7 +81,9 @@ drain_leftover_host_actions() {
     [ -n "$HOST_ACTIONS_OK" ] || return 0
     # An update (exit 11) may still be pulling / rebuilding / health-checking; a
     # reboot or rebuild queued alongside it waits for the next check-in.
-    if systemctl is-active --quiet netmon-update.service 2>/dev/null; then
+    # (REL-8: the update lock also covers the weekly refresh and a manual run.)
+    if systemctl is-active --quiet netmon-update.service 2>/dev/null \
+            || { [ -f "$REPO_DIR/lib/update-common.sh" ] && ( . "$REPO_DIR/lib/update-common.sh"; ! update_lock_free ); }; then
         log "leftover host action found; waiting — an update is in progress"
         # Date what was queued now, so its age is its own when it is finally drained.
         host_action --stamp >/dev/null 2>&1
@@ -115,8 +117,10 @@ if command -v flock >/dev/null 2>&1; then
     # Self-heal an unreadable lock (someone made it 0600 as root) the way
     # ensure_env_readable heals the env file: the service user has NOPASSWD sudo.
     if open_checkin_lock || { sudo -n chmod 0666 "$CHECKIN_LOCK" 2>/dev/null && open_checkin_lock; }; then
-        if ! flock -w 600 8; then
-            log "another check-in or host action is still running after 10 minutes; skipping"
+        # 540 s, under the unit's 600 s TimeoutStartSec, so a long update makes this
+        # run skip cleanly instead of being killed as a failed unit.
+        if ! flock -w 540 8; then
+            log "another check-in, host action or update is still running after 9 minutes; skipping"
             exit 0
         fi
         # host-action.sh runs inside this lock: it must not try to take it again.
@@ -161,7 +165,7 @@ if [ "$rc" = "10" ]; then
     # netmon.env is NOT picked up. `up -d --force-recreate` rebuilds the
     # container with the new environment.
     log "config changed; recreating collector to load new env"
-    if "${DC[@]}" up -d --force-recreate collector >/dev/null 2>&1; then
+    if "${DC[@]}" up -d --no-build --force-recreate collector >/dev/null 2>&1; then
         log "collector recreated"
     else
         log "collector recreate FAILED"
@@ -177,7 +181,7 @@ elif [ "$rc" = "11" ]; then
     # the post-update healthcheck + auto-rollback. We must NOT run the update
     # inline: it rebuilds the very stack our `compose exec ... checkin` just used.
     log "dashboard requested update; recreating collector, then triggering auto-update"
-    if "${DC[@]}" up -d --force-recreate collector >/dev/null 2>&1; then
+    if "${DC[@]}" up -d --no-build --force-recreate collector >/dev/null 2>&1; then
         log "collector recreated (any pushed config applied)"
     else
         log "collector recreate FAILED"
@@ -208,7 +212,7 @@ elif [ "$rc" = "12" ]; then
     # implies the config-recreate of 10, so apply any pushed config first, then
     # hand the action(s) to scripts/host-action.sh (the host-side allow-list).
     log "host action requested; recreating collector, then draining host-action queue"
-    if "${DC[@]}" up -d --force-recreate collector >/dev/null 2>&1; then
+    if "${DC[@]}" up -d --no-build --force-recreate collector >/dev/null 2>&1; then
         log "collector recreated (any pushed config applied)"
     else
         log "collector recreate FAILED"

@@ -1,25 +1,51 @@
 #!/usr/bin/env bash
-# rollback.sh — restore the box to the last known-good state.
+# rollback.sh — restore the box to a commit that passed its post-update check.
+#
+#   rollback.sh               to the rollback anchor (last-known-good-sha: the
+#                             passing commit before the one running now)
+#   rollback.sh --to <sha>    to that commit (auto-update.sh passes the last
+#                             commit that passed, after a failed update)
 #
 # Three components get rolled back together:
-#   1. Git: reset --hard to the SHA saved in /var/lib/netmon/last-known-good-sha
-#   2. Docker image: retag netmon/collector:previous -> :latest
+#   1. Git: reset --hard to the target commit
+#   2. Docker image: the CI image for that commit, :<sha> (pulled, or still in the
+#      local cache from when it ran). Built locally only on a box with
+#      NETMON_ALLOW_LOCAL_BUILD=1 (REL-8).
 #   3. Database: restore from /var/lib/netmon/db-snapshots/latest.sql.gz
 #
 # Called from:
-#   - scripts/auto-update.sh on a failed post-update healthcheck (automatic)
+#   - scripts/auto-update.sh on a failed post-update check (automatic, --to)
 #   - sudo netmon-rollback (manual, via ./netmon -> System -> Rollback)
+#   - the dashboard's rollback host action (scripts/host-action.sh)
 #
-# Exits 0 on success, non-zero on failure (and leaves the box in whatever
-# state we reached — at worst, you re-run setup.sh).
+# Takes the update lock shared with auto-update.sh and weekly-deep-refresh.sh
+# (or runs under the caller's, when auto-update.sh starts it).
+#
+# Exits 0 on success; 3 when the box is already on the target (nothing was rolled
+# back, so a broken box is still broken); 4 when the rolled-back release fails its
+# health check (current-sha is then NOT moved); other non-zero on failure (and leaves
+# the box in whatever state we reached — at worst, you re-run setup.sh).
 
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-SNAP_DIR="/var/lib/netmon/db-snapshots"
-SHA_FILE="/var/lib/netmon/last-known-good-sha"
+# shellcheck source=../lib/update-common.sh
+. "$REPO_DIR/lib/update-common.sh"
+SNAP_DIR="$NETMON_STATE_DIR/db-snapshots"
+SHA_FILE="$LKG_FILE"
 LATEST_SNAP="$SNAP_DIR/latest.sql.gz"
-ENV_FILE="/etc/netmon/netmon.env"
+ENV_FILE="$NETMON_ENV_FILE"
+TO_SHA=""
+UPDATE_LOCK_HELD_BY_CALLER=0
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --to) TO_SHA="${2:-}"; shift 2 || shift ;;
+        # Only auto-update.sh passes this: it holds the update lock on fd 6, which
+        # this process inherited.
+        --lock-held) UPDATE_LOCK_HELD=1; UPDATE_LOCK_HELD_BY_CALLER=1; shift ;;
+        *) echo "usage: $0 [--to <commit sha>]" >&2; exit 2 ;;
+    esac
+done
 
 LOG_TAG="netmon-rollback"
 log() {
@@ -59,21 +85,27 @@ ensure_env_readable
 # the snapshot: a plain `[[ -e ]]` answers "no" for a directory it cannot search,
 # which would skip the DB restore and say only "no snapshot". So fall back to
 # sudo for both the test and the read.
-snap_exists() {
-    [[ -e "$LATEST_SNAP" ]] || sudo -n test -e "$LATEST_SNAP" 2>/dev/null
+snap_exists() {   # the file resolved by snap_resolve (one snapshot, start to finish)
+    [[ -n "$SNAP_FILE" ]] || return 1
+    [[ -e "$SNAP_FILE" ]] || sudo -n test -e "$SNAP_FILE" 2>/dev/null
 }
 # latest.sql.gz is a symlink that db-snapshot.sh re-points. Resolve it ONCE to the
-# timestamped file it names and use that file for both the check and the restore:
-# otherwise a snapshot taken in between could swap the file after it was checked.
-# (The timestamped file itself is never rewritten, and the newest one is never
-# pruned.) Falls back to the symlink path if it cannot be resolved.
+# timestamped file it names (netmon_<stamp>.sql.gz) and use exactly that file for
+# the label check, the integrity check and the restore. (The timestamped file is
+# never rewritten, and the newest one is never pruned.) If it cannot be pinned to
+# such a file, there is no snapshot to restore: never fall back to the symlink
+# path, which a snapshot taken meanwhile could re-point (REL-8 review).
 SNAP_FILE=""
 snap_resolve() {
-    SNAP_FILE="$(readlink -f "$LATEST_SNAP" 2>/dev/null || sudo -n readlink -f "$LATEST_SNAP" 2>/dev/null || true)"
-    [[ -n "$SNAP_FILE" ]] || SNAP_FILE="$LATEST_SNAP"
+    local f
+    f="$(readlink -f "$LATEST_SNAP" 2>/dev/null || sudo -n readlink -f "$LATEST_SNAP" 2>/dev/null || true)"
+    case "$(basename "${f:-x}")" in
+        netmon_*.sql.gz) SNAP_FILE="$f" ;;
+        *) SNAP_FILE="" ;;
+    esac
 }
 snap_cat() {
-    [[ -n "$SNAP_FILE" ]] || snap_resolve
+    [[ -n "$SNAP_FILE" ]] || return 1
     if [[ -r "$SNAP_FILE" ]]; then
         gunzip -c "$SNAP_FILE"
     else
@@ -93,18 +125,54 @@ snap_intact() {
 
 cd "$REPO_DIR"
 
+lock_rc=0
+update_lock_take 600 || lock_rc=$?
+if [[ "$lock_rc" -ne 0 ]]; then
+    log "FATAL: another update, weekly refresh or rollback still holds the update lock after 10 minutes (or it cannot be opened); not rolling back now"
+    exit 1
+fi
+# A rollback stops and restarts the collector, so no check-in may run beside it
+# (lock order: update, then check-in). Already held when auto-update.sh started us
+# (--lock-held) or when the check-in wrapper drains a dashboard rollback.
+if [[ "$UPDATE_LOCK_HELD_BY_CALLER" -eq 0 && "${NETMON_CHECKIN_LOCKED:-}" != "1" ]] && command -v flock >/dev/null 2>&1; then
+    CHECKIN_LOCK_FILE="${NETMON_LOCK_DIR:-/run/lock}/netmon-checkin.lock"
+    [[ -e "$CHECKIN_LOCK_FILE" ]] || ( umask 000; : >>"$CHECKIN_LOCK_FILE" ) 2>/dev/null || true
+    if ! { exec 8<"$CHECKIN_LOCK_FILE"; } 2>/dev/null || ! flock -w 600 8; then
+        log "FATAL: a check-in still holds the check-in lock after 10 minutes (or it cannot be opened); not rolling back now"
+        exit 1
+    fi
+fi
+
 log "=== NetMon rollback starting ==="
 
 # --- 1. Validate we have something to roll back to ----------------------
 
-if [[ ! -f "$SHA_FILE" ]]; then
-    log "FATAL: no last-known-good SHA at $SHA_FILE — has auto-update ever succeeded?"
-    log "       Manual recovery: git log; git reset --hard <sha>; ./netmon restart"
+if [[ -n "$TO_SHA" ]]; then
+    TARGET_SHA="$TO_SHA"
+else
+    TARGET_SHA="$(state_read "$SHA_FILE")"
+    if [[ -z "$TARGET_SHA" ]]; then
+        log "FATAL: no rollback anchor at $SHA_FILE — no earlier release has passed its post-update check on this box"
+        log "       Manual recovery: git log; git reset --hard <sha>; ./netmon restart"
+        exit 1
+    fi
+fi
+if ! is_full_sha "$TARGET_SHA" || ! git -C "$REPO_DIR" cat-file -e "${TARGET_SHA}^{commit}" 2>/dev/null; then
+    log "FATAL: rollback target '${TARGET_SHA:0:40}' is not a commit in this checkout"
     exit 1
 fi
-TARGET_SHA="$(cat "$SHA_FILE")"
-if [[ -z "$TARGET_SHA" ]]; then
-    log "FATAL: $SHA_FILE is empty"
+
+# The image comes first: without one for the target there is nothing to roll back
+# to, and nothing below should be undone for it.
+log "fetching the collector image for :${TARGET_SHA:0:8}..."
+ROLLBACK_IMAGE_SOURCE="ci"
+if ci_image_fetch "$TARGET_SHA"; then
+    log "  CI image present"
+elif local_build_allowed; then
+    ROLLBACK_IMAGE_SOURCE="local-build"
+    log "  no CI image (${IMAGE_FAIL_KIND}); NETMON_ALLOW_LOCAL_BUILD is set, so it is built after the checkout moves"
+else
+    log "FATAL: no CI image for ${TARGET_SHA:0:8} (${IMAGE_FAIL_KIND}) and this box may not build its own; not rolling back"
     exit 1
 fi
 
@@ -113,10 +181,10 @@ log "current SHA: $CURRENT_SHA"
 log "target  SHA: $TARGET_SHA"
 
 if [[ "$CURRENT_SHA" == "$TARGET_SHA" ]]; then
-    log "already on the last-known-good SHA — nothing to roll back"
+    log "already on the rollback target — nothing to roll back"
     log "(if the box is actually broken, the rollback target is itself broken;"
     log " run: ./netmon factory-reset and re-run the wizard from a backup)"
-    exit 0
+    exit 3
 fi
 
 # --- 2. Stop containers (they hold the DB and the current image) --------
@@ -124,12 +192,9 @@ fi
 log "stopping containers..."
 "${DC[@]}" down >/dev/null 2>&1 || true
 
-# --- 3. Select the rolled-back image (REL-3) -----------------------------
-# CI publishes an immutable :<sha> image for every main commit, and compose
-# reads the tag from the repo-root .env. Point it at the rollback target's SHA;
-# step 6 pulls it (usually a cache hit, so offline-safe) or falls back to a local
-# build. If TARGET_SHA predates REL-3, its compose uses the old build path and
-# the pull simply falls through to a build — still correct.
+# --- 3. Select the rolled-back image -------------------------------------
+# Compose reads the tag from the repo-root .env. Point it at the rollback
+# target's SHA; the image was fetched (or is about to be built) above.
 ENV_DOTFILE="$REPO_DIR/.env"
 if [[ -f "$ENV_DOTFILE" ]] && grep -q '^NETMON_IMAGE_TAG=' "$ENV_DOTFILE"; then
     sed -i "s|^NETMON_IMAGE_TAG=.*|NETMON_IMAGE_TAG=${TARGET_SHA}|" "$ENV_DOTFILE"
@@ -148,9 +213,17 @@ git -C "$REPO_DIR" reset --hard "$TARGET_SHA" >/dev/null 2>&1 || {
 
 # --- 5. Start postgres only, restore from snapshot ---------------------
 
-if snap_exists; then
+# The snapshot is restored only onto the commit whose schema it holds: the label
+# db-snapshot.sh writes beside each dump (<dump>.sha) before it is published. A
+# dump with no label predates REL-8 (a new one that cannot be labelled is
+# discarded) and is restored as it always was.
+snap_resolve
+SNAP_SHA="$(state_read "$SNAP_FILE.sha")"
+if [[ -n "$SNAP_SHA" && "$SNAP_SHA" != "$TARGET_SHA" ]]; then
+    log "snapshot was taken on ${SNAP_SHA:0:8}, not on the target ${TARGET_SHA:0:8} — NOT restoring it; the DB keeps its current state"
+elif snap_exists; then
     log "starting postgres for snapshot restore..."
-    "${DC[@]}" up -d postgres >/dev/null
+    "${DC[@]}" up -d --no-build postgres >/dev/null
     # Wait for postgres health
     for _ in 1 2 3 4 5 6 7 8 9 10; do
         if "${DC[@]}" exec -T postgres pg_isready -U netmon -d netmon >/dev/null 2>&1; then
@@ -159,7 +232,8 @@ if snap_exists; then
         sleep 2
     done
 
-    snap_resolve
+    # SNAP_FILE was resolved ONCE, above, and its label checked: a snapshot taken
+    # since then is not the one that was checked, so it is not re-resolved here.
     log "restoring DB snapshot: $(basename "$SNAP_FILE")"
     # Reset the schema, then load, in ONE transaction. The plain pg_dump carries
     # no DROP statements, so loading it into the current (post-update) schema used
@@ -193,25 +267,37 @@ else
     log "no snapshot at $LATEST_SNAP — DB will continue with current state"
 fi
 
-# --- 6. Pull the rolled-back image (or rebuild), then bring everything up -
+# --- 6. Build (allowed boxes only), then bring everything up ---------------
+# --no-build: compose would otherwise build a missing image from `build:` itself.
 
-log "pulling rolled-back collector image :${TARGET_SHA:0:8} (or building if unreachable)..."
-if ! "${DC[@]}" pull collector >/dev/null 2>&1; then
-    log "  pull failed (registry unreachable / tag missing); building locally"
-    "${DC[@]}" build --pull collector >/dev/null 2>&1 || log "  WARN: local build also failed"
+if [[ "$ROLLBACK_IMAGE_SOURCE" == "local-build" ]]; then
+    log "building collector :${TARGET_SHA:0:8} locally (NETMON_ALLOW_LOCAL_BUILD)..."
+    "${DC[@]}" build --pull collector >/dev/null 2>&1 || log "  WARN: local build failed"
 fi
 
 log "starting all containers..."
-"${DC[@]}" up -d >/dev/null
+"${DC[@]}" up -d --no-build >/dev/null
+record_image_source
 
-# Wait for collector to be reachable
-log "waiting for collector to come up..."
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if "${DC[@]}" exec -T collector python -m collector --version >/dev/null 2>&1; then
+# The rolled-back release must be HEALTHY, not merely start: the blocking
+# readiness command, retried while the collector settles (up to ~5 minutes).
+log "waiting for the collector to pass its health check..."
+healthy=0
+for _ in $(seq 1 "${NETMON_ROLLBACK_HEALTH_TRIES:-10}"); do
+    if timeout 300 "${DC[@]}" exec -T collector python -m collector healthcheck --verbose >/dev/null 2>&1; then
+        healthy=1
         break
     fi
-    sleep 2
+    sleep "${NETMON_ROLLBACK_HEALTH_WAIT:-30}"
 done
+if [[ "$healthy" -ne 1 ]]; then
+    log "FATAL: rolled back to ${TARGET_SHA:0:8}, but its health check does not pass — the box needs attention"
+    exit 4
+fi
 
-log "=== rollback complete; now on $(git -C "$REPO_DIR" rev-parse --short HEAD) ==="
+# Healthy again on a commit that passed here before: it is the release the box
+# reports, and the one the next update rolls back to.
+state_write "$CURRENT_SHA_STATE" "$TARGET_SHA" || log "WARN: could not record current-sha"
+
+log "=== rollback complete; now on $(git -C "$REPO_DIR" rev-parse --short HEAD), health check passed ==="
 exit 0

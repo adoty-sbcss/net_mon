@@ -11,6 +11,16 @@
 
 set -euo pipefail
 
+# REL-8: which commit's schema this dump holds. rollback.sh restores a snapshot only
+# onto that commit, so the label must be written HERE, next to the symlink, and only
+# when a dump was really made. auto-update.sh passes the commit it is leaving; by
+# hand it defaults to the checkout's HEAD (the release the box runs).
+SNAP_COMMIT=""
+if [[ "${1:-}" == "--commit" ]]; then SNAP_COMMIT="${2:-}"; fi
+if [[ -z "$SNAP_COMMIT" ]]; then
+    SNAP_COMMIT="$(git -C "$(cd "$(dirname "$0")/.." && pwd)" rev-parse HEAD 2>/dev/null || echo unknown)"
+fi
+
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SNAP_DIR="/var/lib/netmon/db-snapshots"
 RETENTION_DAYS="${NETMON_SNAPSHOT_RETENTION_DAYS:-7}"
@@ -80,8 +90,18 @@ if ! "${DC[@]}" exec -T postgres sh -c \
     exit 1
 fi
 
+# Label THIS dump with its commit (an immutable sidecar beside it) before anything
+# points at it. A dump that cannot be labelled is discarded: an unlabelled dump
+# reads as a pre-REL-8 one and would be restored onto any commit.
+if ! { printf '%s\n' "$SNAP_COMMIT" >"$TARGET.sha"; } 2>/dev/null \
+        && ! printf '%s\n' "$SNAP_COMMIT" | sudo -n tee "$TARGET.sha" >/dev/null 2>&1; then
+    log "ERROR: could not label the snapshot with its commit; discarding it"
+    rm -f "$TARGET" 2>/dev/null || sudo -n rm -f "$TARGET" 2>/dev/null || true
+    exit 1
+fi
+
 SIZE="$(stat -c %s "$TARGET" 2>/dev/null || echo 0)"
-log "snapshot done: $(basename "$TARGET") ($SIZE bytes)"
+log "snapshot done: $(basename "$TARGET") ($SIZE bytes, commit ${SNAP_COMMIT:0:12})"
 
 # Pruning: delete snapshots older than RETENTION_DAYS, keep at least 1 most recent.
 KEEP_LIST="$(ls -1t "$SNAP_DIR"/netmon_*.sql.gz 2>/dev/null | head -1 || true)"
@@ -92,7 +112,7 @@ while IFS= read -r f; do
     [[ "$f" == "$KEEP_LIST" ]] && continue
     age_days=$(( ( $(date +%s) - $(stat -c %Y "$f") ) / 86400 ))
     if (( age_days > RETENTION_DAYS )); then
-        rm -f "$f"
+        rm -f "$f" "$f.sha"
         log "pruned $(basename "$f") (age ${age_days}d)"
         PRUNED=$((PRUNED + 1))
     fi
@@ -102,7 +122,8 @@ if (( PRUNED > 0 )); then
     log "pruned $PRUNED old snapshot(s); kept $(ls "$SNAP_DIR"/netmon_*.sql.gz 2>/dev/null | wc -l)"
 fi
 
-# Update the "latest snapshot" symlink for rollback.sh to find easily.
+# Update the "latest snapshot" symlink for rollback.sh to find easily. Its label is
+# the sidecar of the file it points to (<dump>.sha), written above.
 ln -sfn "$(basename "$TARGET")" "$SNAP_DIR/latest.sql.gz"
 
 exit 0

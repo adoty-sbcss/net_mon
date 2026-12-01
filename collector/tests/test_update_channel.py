@@ -218,78 +218,13 @@ def test_unpinned_stable_and_canary_follow_main(repo, tmp_path) -> None:
 
 
 # --- weekly-deep-refresh.sh -----------------------------------------------
-
-REFRESH_FUNCS = _between(REFRESH, 'ENV_FILE="/etc/netmon/netmon.env"', "\n# Pull the latest code first")
-
-
-def _follows_main(tmp_path: Path, env_text: str | None, *, unreadable: bool = False) -> tuple[bool, str]:
-    env_file = tmp_path / "etc" / "netmon.env"
-    env_file.parent.mkdir(exist_ok=True)
-    if env_text is not None:
-        env_file.write_text(env_text, encoding="utf-8", newline="\n")
-        if unreadable:
-            env_file.chmod(0o000)
-    funcs = REFRESH_FUNCS.replace('ENV_FILE="/etc/netmon/netmon.env"', f'ENV_FILE="{env_file.as_posix()}"')
-    assert env_file.as_posix() in funcs
-    script = tmp_path / "refresh.sh"
-    script.write_text(
-        "set -euo pipefail\nsudo() { return 1; }\n" + funcs
-        + '\nif channel_follows_main; then echo "PULL"; else echo "NOPULL $CHANNEL_NOTE"; fi\n',
-        encoding="utf-8", newline="\n",
-    )
-    proc = subprocess.run([_bash(), script.as_posix()], capture_output=True, text=True)
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    return proc.stdout.startswith("PULL"), proc.stdout.strip()
+# REL-8: the weekly refresh no longer moves the box between commits at all (it
+# used to `git pull` main, which this file once had to fence with the channel).
+# With no git in it, a held or pinned box cannot be moved by it.
 
 
-@pytest.mark.parametrize(
-    "env_text",
-    [
-        "NETMON_UPDATE_CHANNEL=hold\n",
-        'NETMON_UPDATE_CHANNEL="Hold"\n',
-        "NETMON_UPDATE_CHANNEL=hold\r\n",
-        "NETMON_UPDATE_CHANNEL=stable\nNETMON_UPDATE_CHANNEL=hold\n",  # last one wins
-        "NETMON_UPDATE_CHANNEL=stable\nNETMON_UPDATE_REF=abc1234\n",
-        "NETMON_UPDATE_REF=abc1234\n",  # channel unset == stable
-        "NETMON_UPDATE_CHANNEL=nightly\nNETMON_UPDATE_REF=abc1234\n",
-        "NETMON_UPDATE_CHANNEL=hold\nNETMON_UPDATE_REF=abc1234\n",
-    ],
-)
-def test_weekly_refresh_does_not_pull_on_a_held_or_pinned_box(tmp_path, env_text) -> None:
-    follows, out = _follows_main(tmp_path, env_text)
-    assert not follows, out
-    assert "hold" in out or "pinned" in out
-
-
-@pytest.mark.parametrize(
-    "env_text",
-    [
-        None,  # no env file yet (box not set up)
-        "POSTGRES_USER=netmon\n",
-        "NETMON_UPDATE_CHANNEL=stable\nNETMON_UPDATE_REF=\n",
-        'NETMON_UPDATE_CHANNEL=stable\nNETMON_UPDATE_REF=""\n',
-        "NETMON_UPDATE_CHANNEL=canary\nNETMON_UPDATE_REF=abc1234\n",
-        "NOT_NETMON_UPDATE_CHANNEL=hold\n",
-        "# NETMON_UPDATE_CHANNEL=hold\n",
-    ],
-)
-def test_weekly_refresh_still_pulls_when_the_box_follows_main(tmp_path, env_text) -> None:
-    follows, out = _follows_main(tmp_path, env_text)
-    assert follows, out
-
-
-@pytest.mark.skipif(
-    sys.platform == "win32" or (hasattr(os, "geteuid") and os.geteuid() == 0),
-    reason="needs a file the test user genuinely cannot read",
-)
-def test_weekly_refresh_fails_closed_when_the_channel_cannot_be_read(tmp_path) -> None:
-    follows, out = _follows_main(tmp_path, "NETMON_UPDATE_CHANNEL=hold\n", unreadable=True)
-    assert not follows
-    assert "cannot read" in out
-
-
-def test_weekly_refresh_consults_the_channel_before_any_pull() -> None:
-    gate = REFRESH.index("if ! channel_follows_main; then")
-    assert gate < REFRESH.index("git fetch --quiet origin main") < REFRESH.index("git pull --ff-only")
+def test_weekly_refresh_never_moves_the_checkout() -> None:
     code = "\n".join(ln for ln in REFRESH.splitlines() if not ln.lstrip().startswith("#"))
-    assert code.count("git pull --") == 1
+    for forbidden in ("git pull", "git fetch", "git reset", "git checkout"):
+        assert forbidden not in code, forbidden
+    assert "update_lock_take" in code
