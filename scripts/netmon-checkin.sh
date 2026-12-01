@@ -117,8 +117,10 @@ if command -v flock >/dev/null 2>&1; then
     # Self-heal an unreadable lock (someone made it 0600 as root) the way
     # ensure_env_readable heals the env file: the service user has NOPASSWD sudo.
     if open_checkin_lock || { sudo -n chmod 0666 "$CHECKIN_LOCK" 2>/dev/null && open_checkin_lock; }; then
-        if ! flock -w 600 8; then
-            log "another check-in or host action is still running after 10 minutes; skipping"
+        # 540 s, under the unit's 600 s TimeoutStartSec, so a long update makes this
+        # run skip cleanly instead of being killed as a failed unit.
+        if ! flock -w 540 8; then
+            log "another check-in, host action or update is still running after 9 minutes; skipping"
             exit 0
         fi
         # host-action.sh runs inside this lock: it must not try to take it again.

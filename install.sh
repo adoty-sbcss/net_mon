@@ -128,7 +128,7 @@ log "Fetching the collector image..."
 # `build:` can report success without an image, so ask docker directly.
 # shellcheck source=lib/update-common.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib/update-common.sh"
-FIRST_TAG="$(grep -E '^NETMON_IMAGE_TAG=' .env 2>/dev/null | tail -1 | cut -d= -f2-)"
+FIRST_TAG="$(image_tag_from_env .)"
 FIRST_TAG="${FIRST_TAG:-stable}"
 if ci_image_fetch "$FIRST_TAG"; then
     log "pulled the CI collector image :${FIRST_TAG:0:12}"

@@ -38,7 +38,7 @@ cd "$REPO_DIR"
 # shellcheck source=../lib/update-common.sh
 . "$REPO_DIR/lib/update-common.sh"
 # --lock-held: this run was re-executed by an instance that holds the update lock
-# (selfheal_reclone), on the same fd 9. Only ever passed by this script itself.
+# (selfheal_reclone), on the same fd 6. Only ever passed by this script itself.
 [[ "${1:-}" == "--lock-held" ]] && UPDATE_LOCK_HELD=1
 
 # State files (lib/update-common.sh): current-sha (the commit that last PASSED its
@@ -601,19 +601,50 @@ post_update_checkin() {
     local what="${1:-post-update}" i rc
     for (( i = 1; i <= CHECKIN_TRIES; i++ )); do
         rc=0
-        timeout 600 docker compose exec -T collector python -m collector checkin >/dev/null 2>&1 9>&- 8>&- || rc=$?
+        local out
+        out="$(timeout 600 docker compose exec -T collector python -m collector checkin 2>&1 6>&- 8>&-)" || rc=$?
         case "$rc" in
-            0|11) log "  $what check-in reached the dashboard (rc=$rc)"; return 0 ;;
-            10|12)
-                log "  $what check-in reached the dashboard (rc=$rc); recreating the collector to load the pushed config"
-                timeout 300 docker compose up -d --no-build --force-recreate collector >/dev/null 2>&1 \
-                    || log "  WARN: recreate after the check-in failed; the next timer check-in retries it"
+            0) log "  $what check-in reached the dashboard"; return 0 ;;
+            10|11|12)
+                # All three imply a config apply the collector has already
+                # acknowledged (checkin.py), so it is recreated to load it.
+                log "  $what check-in reached the dashboard (rc=$rc); recreating the collector to load any pushed config"
+                if ! timeout 300 docker compose up -d --no-build --force-recreate collector >/dev/null 2>&1; then
+                    # As netmon-checkin.sh does: drop the acknowledgement so the next
+                    # check-in applies the config again.
+                    rm -f "$NETMON_STATE_DIR/applied-config-version" 2>/dev/null \
+                        || sudo -n rm -f "$NETMON_STATE_DIR/applied-config-version" 2>/dev/null || true
+                    log "  WARN: recreate after the check-in failed; the config is left pending for the next check-in"
+                fi
                 return 3 ;;
         esac
-        log "  $what check-in attempt $i/$CHECKIN_TRIES failed (rc=$rc)"
+        log "  $what check-in attempt $i/$CHECKIN_TRIES failed (rc=$rc): $(printf '%s' "$out" | tail -n 3 | tr '\n' ' ' | cut -c1-300)"
         (( i < CHECKIN_TRIES )) && sleep "$CHECKIN_RETRY_SECONDS"
     done
     return 1
+}
+
+# 2b. An update that did not finish. The marker is written just before the git
+# reset and cleared when the run ends verified or rolled back, so finding it with
+# HEAD on its target means the last run died part-way (power, a kill, the unit
+# timeout) with the checkout moved and the release never verified. That run is
+# finished now: verified like a changed target, and rolled back to where it came
+# from if it fails, instead of being treated as "the release this box runs".
+INFLIGHT_FILE="$NETMON_STATE_DIR/update-in-flight"
+INFLIGHT="$(state_read "$INFLIGHT_FILE")"
+INFLIGHT_FROM="${INFLIGHT%% *}"
+INFLIGHT_TO="${INFLIGHT##* }"
+RECOVERING=0
+if [[ -n "$INFLIGHT" && "$INFLIGHT_TO" == "$LOCAL" ]] && is_full_sha "$INFLIGHT_FROM" && [[ "$INFLIGHT_FROM" != "$LOCAL" ]]; then
+    RECOVERING=1
+    log "the update ${INFLIGHT_FROM:0:8} -> ${LOCAL:0:8} did not finish last time; verifying it now"
+    if [[ "$TARGET_CHANGED" -eq 0 ]]; then TARGET_CHANGED=1; fi
+else
+    INFLIGHT_FROM=""
+fi
+inflight_clear() {
+    [[ -e "$INFLIGHT_FILE" ]] || return 0
+    rm -f "$INFLIGHT_FILE" 2>/dev/null || sudo -n rm -f "$INFLIGHT_FILE" 2>/dev/null || true
 }
 
 # 3. REL-8 gate. Everything below changes the box; nothing above did. A commit
@@ -621,7 +652,7 @@ post_update_checkin() {
 # already failed its post-update check here stops the run with the box untouched.
 # "Pinned" decides the status: a pin naming such a commit is an operator error the
 # dashboard should flag (failed); main's tip simply is not ready yet (skipped).
-if [[ "$TARGET_CHANGED" -eq 1 ]] && sha_failed_here "$REMOTE"; then
+if [[ "$TARGET_CHANGED" -eq 1 && "$RECOVERING" -eq 0 ]] && sha_failed_here "$REMOTE"; then
     refuse "${REMOTE:0:8} failed its post-update check on this box ($(sha_failed_when "$REMOTE")); waiting for a newer release"
 fi
 
@@ -642,15 +673,12 @@ fi
 # this box, not whatever HEAD was. current-sha is written only after a passed check
 # (both before and since REL-8), so while it equals HEAD, HEAD is that commit.
 # Otherwise fall back to the rollback anchor, and only then to HEAD itself.
-PREV_GOOD="$(state_read "$CURRENT_SHA_STATE")"
-if [[ "$PREV_GOOD" != "$LOCAL" ]]; then
-    anchor="$(state_read "$LKG_FILE")"
-    if is_full_sha "$anchor" && git cat-file -e "${anchor}^{commit}" 2>/dev/null; then
-        PREV_GOOD="$anchor"
-    else
-        PREV_GOOD="$LOCAL"
-    fi
-fi
+is_commit_here() { is_full_sha "$1" && git cat-file -e "${1}^{commit}" 2>/dev/null; }
+PREV_GOOD=""
+for cand in "${INFLIGHT_FROM:-}" "$(state_read "$CURRENT_SHA_STATE")" "$(state_read "$LKG_FILE")"; do
+    if is_commit_here "$cand"; then PREV_GOOD="$cand"; break; fi
+done
+[[ -n "$PREV_GOOD" ]] || PREV_GOOD="$LOCAL"
 log "pre-update: rollback target is ${PREV_GOOD:0:8} (last commit that passed here)"
 
 # 3a'. Hold the check-in lock from here until the new release is verified, so the
@@ -660,16 +688,26 @@ log "pre-update: rollback target is ${PREV_GOOD:0:8} (last commit that passed he
 # inherited.
 CHECKIN_LOCK_FILE="${NETMON_LOCK_DIR:-/run/lock}/netmon-checkin.lock"
 if [[ "${NETMON_CHECKIN_LOCKED:-}" != "1" ]] && command -v flock >/dev/null 2>&1; then
-    if { exec 8<"$CHECKIN_LOCK_FILE"; } 2>/dev/null; then
-        flock -w 600 8 || log "WARN: the check-in lock stayed busy for 10 minutes; verifying without it"
+    # Created once, world-openable, opened read-only: the rules netmon-checkin.sh
+    # and host-action.sh use for the same file.
+    [[ -e "$CHECKIN_LOCK_FILE" ]] || ( umask 000; : >>"$CHECKIN_LOCK_FILE" ) 2>/dev/null \
+        || sudo -n sh -c "umask 000; : >>'$CHECKIN_LOCK_FILE'" 2>/dev/null || true
+    if ! { exec 8<"$CHECKIN_LOCK_FILE"; } 2>/dev/null \
+            && ! { sudo -n chmod 0666 "$CHECKIN_LOCK_FILE" 2>/dev/null && { exec 8<"$CHECKIN_LOCK_FILE"; } 2>/dev/null; }; then
+        refuse "cannot open the check-in lock $CHECKIN_LOCK_FILE, so the update could race a check-in"
     fi
+    flock -w 600 8 || refuse "a check-in held the check-in lock for 10 minutes; trying again next run"
 fi
 
 # 3a''. Baseline: can the release the box runs NOW reach the dashboard? If not, the
 # dashboard or the network is down tonight, and a failed post-update check-in would
 # say nothing about the new release: verify with the health check alone, and say so.
-CHECKIN_GATE=1
-if [[ "$TARGET_CHANGED" -eq 1 ]]; then
+# A night with nothing new (or one finishing an interrupted update, whose "before"
+# cannot be measured) verifies with the health check alone: a dashboard or WAN blip
+# must not turn "nothing changed" into a failed update.
+CHECKIN_GATE=0
+if [[ "$TARGET_CHANGED" -eq 1 && "$RECOVERING" -eq 0 ]]; then
+    CHECKIN_GATE=1
     if CHECKIN_TRIES=1 post_update_checkin baseline; [[ $? -ne 1 ]]; then
         log "pre-update: ${LOCAL:0:8} checks in, so the new release must too"
     else
@@ -679,24 +717,73 @@ if [[ "$TARGET_CHANGED" -eq 1 ]]; then
 fi
 
 # 3b. pg_dump. Skip silently if the script isn't present (very old clones).
-if [[ "$TARGET_CHANGED" -eq 1 && -x "$REPO_DIR/scripts/db-snapshot.sh" ]]; then
+# db-snapshot.sh labels the dump with the commit it belongs to (latest.sha) when,
+# and only when, it really made one; rollback.sh restores it only onto that commit.
+if [[ "$TARGET_CHANGED" -eq 1 && "$RECOVERING" -eq 0 && -x "$REPO_DIR/scripts/db-snapshot.sh" ]]; then
     log "  taking pre-update DB snapshot"
-    if ! "$REPO_DIR/scripts/db-snapshot.sh" 2>&1 | while read -r ln; do log "    $ln"; done; then
+    if ! "$REPO_DIR/scripts/db-snapshot.sh" --commit "$LOCAL" 2>&1 | while read -r ln; do log "    $ln"; done; then
         log "WARN: pre-update snapshot failed; rollback will lose any new DB state"
-        state_write "$NETMON_STATE_DIR/db-snapshots/latest.sha" "none" || true
-    else
-        # Which commit's schema the snapshot holds: rollback.sh restores it only
-        # onto that commit (a snapshot from another release would load one schema
-        # under the other's code).
-        state_write "$NETMON_STATE_DIR/db-snapshots/latest.sha" "$LOCAL" \
-            || log "WARN: could not tag the snapshot with ${LOCAL:0:8}; rollback will not restore it"
     fi
 fi
+
+# Roll back to the last commit that passed here, and remember the one that did not.
+# blame=yes marks it failed outright; blame=if-checkin-works marks it only if the
+# rolled-back commit can check in (otherwise the dashboard or the network is down,
+# and the release is not what failed).
+roll_back() {   # roll_back <what failed> <blame>
+    local what="$1" blame="$2"
+    log "CRITICAL: $what after update ${LOCAL:0:8} -> ${NEW_HEAD:0:8}; rolling back to ${PREV_GOOD:0:8}"
+    if [[ "$NEW_HEAD" == "$PREV_GOOD" ]]; then
+        RESULT_STATUS="failed"; RESULT_REASON="$what on ${NEW_HEAD:0:8}, the release this box already runs; nothing older to roll back to"
+        exit 1
+    fi
+    if [[ ! -x "$REPO_DIR/scripts/rollback.sh" ]]; then
+        log "FATAL: scripts/rollback.sh missing — box is stuck on ${NEW_HEAD:0:8}"
+        RESULT_STATUS="failed"; RESULT_REASON="$what after update to ${NEW_HEAD:0:8}; rollback.sh missing (box stuck on new build)"
+        exit 1
+    fi
+    local rb=0
+    timeout 1800 "$REPO_DIR/scripts/rollback.sh" --lock-held --to "$PREV_GOOD" 2>&1 | while read -r ln; do log "  $ln"; done || rb=$?
+    if [[ "$rb" -eq 4 ]]; then
+        inflight_clear
+        RESULT_STATUS="failed"; RESULT_REASON="$what after update to ${NEW_HEAD:0:8}; rolled back to ${PREV_GOOD:0:8}, but that fails its health check too (needs attention)"
+        exit 1
+    fi
+    if [[ "$rb" -eq 3 ]]; then
+        RESULT_STATUS="failed"; RESULT_REASON="$what after update to ${NEW_HEAD:0:8}; rollback found the box already on ${PREV_GOOD:0:8}, so it is still broken"
+        exit 1
+    fi
+    if [[ "$rb" -ne 0 ]]; then
+        log "FATAL: auto-rollback also failed — manual intervention required"
+        RESULT_STATUS="failed"; RESULT_REASON="$what after update to ${NEW_HEAD:0:8}; auto-rollback to ${PREV_GOOD:0:8} ALSO failed (manual intervention needed)"
+        exit 1
+    fi
+    inflight_clear
+    local note=""
+    strike_note() { local n; n="$(sha_strikes "$NEW_HEAD")"; if (( n >= FAILED_SHA_STRIKES )); then printf '%s is not tried again on this box' "${NEW_HEAD:0:8}"; else printf 'strike %s of %s for %s' "$n" "$FAILED_SHA_STRIKES" "${NEW_HEAD:0:8}"; fi; }
+    if [[ "$blame" == "yes" ]]; then
+        mark_sha_failed "$NEW_HEAD" "$what"
+        note="; $(strike_note)"
+    elif [[ "$blame" == "no" ]]; then
+        note="; not the release's fault, so ${NEW_HEAD:0:8} will be retried"
+    elif post_update_checkin after-rollback; [[ $? -ne 1 ]]; then
+        mark_sha_failed "$NEW_HEAD" "$what"
+        note="; ${PREV_GOOD:0:8} checks in, so this counts against ${NEW_HEAD:0:8} ($(strike_note))"
+    else
+        note="; ${PREV_GOOD:0:8} cannot check in either (dashboard or network down?), so ${NEW_HEAD:0:8} will be retried"
+    fi
+    log "auto-rollback completed; box is back on ${PREV_GOOD:0:8}$note"
+    RESULT_STATUS="rolled_back"; RESULT_REASON="$what after update to ${NEW_HEAD:0:8}; auto-rolled-back to ${PREV_GOOD:0:8}$note"
+    exit 0
+}
 
 # 4. Move to the resolved target (channel-aware). reset --hard is safe here: the
 # dirty-tree guard at the top already refused to run with local changes, and
 # REMOTE is always a fetched commit (origin/main or a verified pin). This handles
 # pinned downgrades and canary-ahead alike, where a plain --ff-only could not.
+if [[ "$REMOTE" != "$LOCAL" ]] || [[ "$RECOVERING" -eq 1 ]]; then
+    state_write "$INFLIGHT_FILE" "$PREV_GOOD $REMOTE" || log "WARN: could not record the in-flight update"
+fi
 if ! git reset --hard --quiet "$REMOTE"; then
     log "FATAL: git reset to ${REMOTE:0:8} failed; manual intervention needed"
     RESULT_STATUS="failed"; RESULT_REASON="git reset to ${REMOTE:0:8} failed (repo not writable?)"
@@ -707,7 +794,7 @@ log "updated to ${NEW_HEAD:0:8}"
 
 # 4b. Run path migration with the freshly-pulled code.
 log "ensuring canonical paths (and migrating legacy layout if needed)"
-ensure_paths_if_available 2>&1 | while read -r ln; do log "  $ln"; done
+ensure_paths_if_available 2>&1 | while read -r ln; do log "  $ln"; done || log "WARN: path migration reported errors"
 
 # 4c. If install-auto-update.sh or any systemd unit file changed in this
 # pull AND the boxes' update timer is already installed (i.e. setup.sh has
@@ -730,15 +817,13 @@ fi
 if [[ "$IMAGE_SOURCE" == "local-build" ]]; then
     log "building collector ${IMAGE_TAG:0:8} locally (NETMON_ALLOW_LOCAL_BUILD)"
     if ! NETMON_IMAGE_TAG="$IMAGE_TAG" docker compose build --pull --quiet collector 2>&1 | while read -r ln; do log "  $ln"; done; then
-        log "ERROR: local build failed"
-        RESULT_STATUS="failed"; RESULT_REASON="local build of ${IMAGE_TAG:0:8} failed (NETMON_ALLOW_LOCAL_BUILD box; build deps unreachable?)"
-        exit 1
+        roll_back "local build of ${IMAGE_TAG:0:8} failed (build deps unreachable?)" no
     fi
 fi
 
 # Persist the target only after the image exists locally. A failed pull/build
 # must not leave future compose invocations pointing at an unavailable image.
-write_image_tag_env "$IMAGE_TAG"
+write_image_tag_env "$IMAGE_TAG" || roll_back "could not record the image tag in .env" no
 
 # 6. Bring containers up. --no-build: compose builds a missing image from the
 # `build:` stanza on its own, which would be exactly the un-CI'd image the gate
@@ -747,48 +832,6 @@ COMPOSE_ARGS="up -d --no-build --remove-orphans"
 if [[ $NEEDS_RECREATE -eq 1 ]]; then
     COMPOSE_ARGS="up -d --no-build --force-recreate --remove-orphans"
 fi
-
-# Roll back to the last commit that passed here, and remember the one that did not.
-# blame=yes marks it failed outright; blame=if-checkin-works marks it only if the
-# rolled-back commit can check in (otherwise the dashboard or the network is down,
-# and the release is not what failed).
-roll_back() {   # roll_back <what failed> <blame>
-    local what="$1" blame="$2"
-    log "CRITICAL: $what after update ${LOCAL:0:8} -> ${NEW_HEAD:0:8}; rolling back to ${PREV_GOOD:0:8}"
-    if [[ "$TARGET_CHANGED" -eq 0 || "$NEW_HEAD" == "$PREV_GOOD" ]]; then
-        RESULT_STATUS="failed"; RESULT_REASON="$what on ${NEW_HEAD:0:8}, the release this box already runs; nothing older to roll back to"
-        exit 1
-    fi
-    if [[ ! -x "$REPO_DIR/scripts/rollback.sh" ]]; then
-        log "FATAL: scripts/rollback.sh missing — box is stuck on ${NEW_HEAD:0:8}"
-        RESULT_STATUS="failed"; RESULT_REASON="$what after update to ${NEW_HEAD:0:8}; rollback.sh missing (box stuck on new build)"
-        exit 1
-    fi
-    local rb=0
-    timeout 1200 "$REPO_DIR/scripts/rollback.sh" --lock-held --to "$PREV_GOOD" 2>&1 | while read -r ln; do log "  $ln"; done || rb=$?
-    if [[ "$rb" -eq 3 ]]; then
-        RESULT_STATUS="failed"; RESULT_REASON="$what after update to ${NEW_HEAD:0:8}; rollback found the box already on ${PREV_GOOD:0:8}, so it is still broken"
-        exit 1
-    fi
-    if [[ "$rb" -ne 0 ]]; then
-        log "FATAL: auto-rollback also failed — manual intervention required"
-        RESULT_STATUS="failed"; RESULT_REASON="$what after update to ${NEW_HEAD:0:8}; auto-rollback to ${PREV_GOOD:0:8} ALSO failed (manual intervention needed)"
-        exit 1
-    fi
-    local note=""
-    if [[ "$blame" == "yes" ]]; then
-        mark_sha_failed "$NEW_HEAD" "$what"
-        note="; ${NEW_HEAD:0:8} will not be tried again on this box"
-    elif post_update_checkin after-rollback; [[ $? -ne 1 ]]; then
-        mark_sha_failed "$NEW_HEAD" "$what"
-        note="; ${PREV_GOOD:0:8} checks in, so ${NEW_HEAD:0:8} will not be tried again on this box"
-    else
-        note="; ${PREV_GOOD:0:8} cannot check in either (dashboard or network down?), so ${NEW_HEAD:0:8} will be retried"
-    fi
-    log "auto-rollback completed; box is back on ${PREV_GOOD:0:8}$note"
-    RESULT_STATUS="rolled_back"; RESULT_REASON="$what after update to ${NEW_HEAD:0:8}; auto-rolled-back to ${PREV_GOOD:0:8}$note"
-    exit 0
-}
 
 log "docker compose $COMPOSE_ARGS"
 if ! timeout 900 docker compose $COMPOSE_ARGS 2>&1 | while read -r ln; do log "  $ln"; done; then
@@ -823,9 +866,11 @@ else
     if [[ "$ci_rc" -eq 1 ]]; then
         roll_back "post-update check-in failed $CHECKIN_TRIES times" if-checkin-works
     elif [[ "$ci_rc" -eq 3 ]]; then
-        log "re-running the health check on the recreated collector"
+        log "re-running the health check, and a check-in, on the recreated collector"
         sleep 30
         healthy || roll_back "healthcheck failed after loading the pushed config" yes
+        CHECKIN_TRIES=2 post_update_checkin final; [[ $? -ne 1 ]] \
+            || roll_back "check-in failed after loading the pushed config" if-checkin-works
     fi
 fi
 
@@ -833,6 +878,7 @@ fi
 # passed here too; then everything but this image and the anchor's is pruned.
 record_current_sha
 refused_clear
+inflight_clear
 if [[ "$PREV_GOOD" != "$NEW_HEAD" ]]; then
     state_write "$LKG_FILE" "$PREV_GOOD" || log "WARN: could not record the rollback anchor"
 fi

@@ -82,11 +82,21 @@ case "$1" in
   info) echo /var/lib/docker; exit 0 ;;
   compose)
     shift
+    here="$(git -C "$PWD" rev-parse HEAD 2>/dev/null)"
     if [[ "$1" == exec && "$*" == *"collector healthcheck"* ]]; then
-      [[ "$(cat "$STUB_DIR/health")" == ok ]]; exit $?
+      h="$(cat "$STUB_DIR/health")"
+      [[ "$h" == ok ]] && exit 0
+      [[ "$h" == fail ]] && exit 1
+      [[ "$h" == "fail-on:$here" ]] && exit 1   # only that commit is broken
+      exit 0
+    fi
+    if [[ "$1" == exec && "$*" == *"collector checkin"* && -f "$STUB_DIR/checkin_fail_on" ]]; then
+      [[ "$(cat "$STUB_DIR/checkin_fail_on")" == "$here" ]] && exit 1
     fi
     if [[ "$1" == exec && "$*" == *"collector checkin"* ]]; then
-      exit "$(cat "$STUB_DIR/checkin_rc")"
+      seq="$(cat "$STUB_DIR/checkin_rc")"; first="${seq%%,*}"
+      [[ "$seq" == *,* ]] && printf '%s' "${seq#*,}" > "$STUB_DIR/checkin_rc"
+      exit "$first"
     fi
     if [[ "$1" == exec && "$*" == *"--version"* ]]; then exit 0; fi
     if [[ "$1" == exec && "$*" == *pg_isready* ]]; then exit 0; fi
@@ -115,6 +125,7 @@ def box(tmp_path: Path) -> dict:
     # /etc/netmon and /var/lib/netmon on the test machine.
     (root / "lib").mkdir()
     shutil.copy(REPO_ROOT / "lib" / "update-common.sh", root / "lib" / "update-common.sh")
+    (root / "lib" / "update-common.sh").chmod(0o644)
     for name in ("auto-update.sh", "rollback.sh"):
         shutil.copy(REPO_ROOT / "scripts" / name, root / "scripts" / name)
     # The snapshot is not under test; a stub keeps it off the real /var/lib.
@@ -165,6 +176,8 @@ def box(tmp_path: Path) -> dict:
         "NETMON_UPDATE_LOG": str(tmp_path / "auto-update.log"),
         "NETMON_HEALTHCHECK_WAIT": "0",
         "NETMON_POSTUPDATE_CHECKIN_RETRY": "0",
+        "NETMON_ROLLBACK_HEALTH_TRIES": "1",
+        "NETMON_ROLLBACK_HEALTH_WAIT": "0",
     }
     return {"bash": bash, "root": root, "a": a, "b": b, "stub": stub, "state": state,
             "env": env, "envf": envf}
@@ -223,7 +236,7 @@ def test_image_present_and_checks_pass_updates_and_shifts_the_anchor(box: dict) 
 
 def test_failed_healthcheck_rolls_back_to_last_pass_and_strikes_twice(box: dict) -> None:
     images(box, box["a"], box["b"])
-    (box["stub"] / "health").write_text("fail")
+    (box["stub"] / "health").write_text(f"fail-on:{box['b']}")
     r = run_update(box)
     assert r["result"]["status"] == "rolled_back", r["out"]
     assert head(box) == box["a"]
@@ -253,15 +266,9 @@ def test_dashboard_down_before_and_after_does_not_blame_the_release(box: dict) -
 
 def test_failed_checkin_after_update_rolls_back(box: dict) -> None:
     images(box, box["a"], box["b"])
-    # The baseline check-in (on A) works; every later one fails: B cut the box off.
-    script = box["stub"] / "checkin_rc"
-    script.write_text("0")
-    docker = box["stub"] / "bin" / "docker"
-    docker.write_text(docker.read_text().replace(
-        'exit "$(cat "$STUB_DIR/checkin_rc")"',
-        'n=$(cat "$STUB_DIR/checkins" 2>/dev/null || echo 0); echo $((n+1)) > "$STUB_DIR/checkins"; '
-        '[[ $n -eq 0 ]] && exit 0; [[ "$(git -C "$PWD" rev-parse HEAD)" == "$BOX_A" ]] && exit 0; exit 1'))
-    r = run_update(box, BOX_A=box["a"])
+    # A checks in; B cannot: B cut the box off.
+    (box["stub"] / "checkin_fail_on").write_text(box["b"])
+    r = run_update(box)
     assert r["result"]["status"] == "rolled_back", r["out"]
     assert "check-in failed" in r["result"]["reason"]
     assert head(box) == box["a"]
@@ -326,3 +333,90 @@ def test_no_compose_up_can_build_implicitly() -> None:
             code = line.split("#", 1)[0]
             if " up -d" in code and ("compose" in code or "DC[@]" in code or code.strip().startswith(("dc ", "_dc "))):
                 assert "--no-build" in code, f"{rel}: {line.strip()}"
+
+
+def test_an_update_interrupted_after_the_reset_is_finished_or_rolled_back(box: dict) -> None:
+    # The box died after `git reset` to B: HEAD is B, nothing verified, the marker
+    # says where it came from. Main is still B, so this is a "no change" night.
+    images(box, box["a"], box["b"])
+    _git(box["root"], "checkout", "-q", "--detach", box["b"])
+    (box["state"] / "update-in-flight").write_text(f"{box['a']} {box['b']}\n")
+    (box["stub"] / "health").write_text(f"fail-on:{box['b']}")
+    r = run_update(box)
+    assert r["result"]["status"] == "rolled_back", r["out"]
+    assert head(box) == box["a"]                                  # back to where it came from
+    assert state(box, "current-sha") == box["a"]
+    assert not (box["state"] / "update-in-flight").exists()
+
+
+def test_an_interrupted_update_that_is_healthy_is_completed(box: dict) -> None:
+    images(box, box["a"], box["b"])
+    _git(box["root"], "checkout", "-q", "--detach", box["b"])
+    (box["state"] / "update-in-flight").write_text(f"{box['a']} {box['b']}\n")
+    r = run_update(box)
+    assert r["result"]["status"] == "ok", r["out"]
+    assert state(box, "current-sha") == box["b"]
+    assert state(box, "last-known-good-sha") == box["a"]
+    assert not (box["state"] / "update-in-flight").exists()
+
+
+def test_a_no_change_night_does_not_fail_on_a_dashboard_blip(box: dict) -> None:
+    images(box, box["a"], box["b"])
+    assert run_update(box)["result"]["status"] == "ok"
+    (box["stub"] / "checkin_rc").write_text("1")
+    r = run_update(box)
+    assert r["result"]["status"] == "ok", r["out"]
+    assert "healthcheck only" in r["result"]["reason"]
+
+
+def test_a_pushed_config_is_loaded_and_checked_in_again(box: dict) -> None:
+    images(box, box["a"], box["b"])
+    (box["stub"] / "checkin_rc").write_text("0,11,0")   # baseline, post-update (config!), final
+    r = run_update(box)
+    assert r["result"]["status"] == "ok", r["out"]
+    c = calls(box)
+    assert "compose up -d --no-build --force-recreate collector" in c, c
+    assert "final check-in reached the dashboard" in r["out"]
+
+
+def test_a_healthy_rollback_is_required_before_the_box_reports_it(box: dict) -> None:
+    images(box, box["a"], box["b"])
+    assert run_update(box)["result"]["status"] == "ok"            # on B, anchor A
+    (box["stub"] / "health").write_text("fail")
+    p = subprocess.run([box["bash"], str(box["root"] / "scripts" / "rollback.sh")],
+                       cwd=box["root"], env=box["env"], capture_output=True, text=True, timeout=120)
+    assert p.returncode == 4, p.stdout + p.stderr
+    assert state(box, "current-sha") == box["b"]                  # NOT moved to an unhealthy A
+
+
+def test_the_env_tag_reader_survives_a_fresh_checkout(tmp_path: Path) -> None:
+    # setup.sh runs under set -euo pipefail, and a new box has no .env.
+    script = tmp_path / "t.sh"
+    script.write_text(
+        "set -euo pipefail\n"
+        f". '{(REPO_ROOT / 'lib' / 'update-common.sh').as_posix()}'\n"
+        f"cd '{tmp_path.as_posix()}'\n"
+        'T="$(image_tag_from_env .)"; echo "tag=[${T:-stable}]"\n'
+        "printf 'NETMON_IMAGE_TAG=abc\\r\\n' > .env\n"
+        'T="$(image_tag_from_env .)"; echo "tag=[$T]"\n',
+        newline="\n",
+    )
+    p = subprocess.run([_bash(), script.as_posix()], capture_output=True, text=True)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert p.stdout.split() == ["tag=[stable]", "tag=[abc]"], p.stdout
+
+
+def test_setup_and_install_use_the_safe_tag_reader() -> None:
+    for rel in ("setup.sh", "install.sh", "lib/lifecycle.sh", "scripts/host-action.sh",
+                "scripts/netmon-watchdog.sh", "scripts/weekly-deep-refresh.sh"):
+        text = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "grep -E '^NETMON_IMAGE_TAG='" not in text, rel
+
+
+def test_a_rollback_onto_an_unhealthy_commit_reports_failed(box: dict) -> None:
+    images(box, box["a"], box["b"])
+    (box["stub"] / "health").write_text("fail")                  # nothing is healthy
+    r = run_update(box)
+    assert r["result"]["status"] == "failed", r["out"]
+    assert "fails its health check too" in r["result"]["reason"], r["result"]
+    assert state(box, "current-sha") == box["a"]                  # unchanged: A passed earlier, not now

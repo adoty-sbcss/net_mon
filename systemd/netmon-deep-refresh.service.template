@@ -14,6 +14,6 @@ Group=${USER}
 WorkingDirectory=${REPO_DIR}
 ExecStart=${REPO_DIR}/scripts/weekly-deep-refresh.sh
 # No-cache rebuilds re-download apt and pip, can take 5-10 minutes.
-TimeoutStartSec=45min
+TimeoutStartSec=75min
 StandardOutput=journal
 StandardError=journal

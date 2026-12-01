@@ -49,7 +49,7 @@ elif [[ "$lock_rc" -ne 0 ]]; then
 fi
 
 HEAD_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-TAG="$(grep -E '^NETMON_IMAGE_TAG=' "$REPO_DIR/.env" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
+TAG="$(image_tag_from_env "$REPO_DIR")"
 [[ -n "$TAG" ]] || TAG="$HEAD_SHA"
 log "starting; the box runs ${HEAD_SHA:0:8} (image :${TAG:0:12}); no code changes here"
 
@@ -78,7 +78,16 @@ if local_build_allowed; then
     sleep "${NETMON_HEALTHCHECK_WAIT:-120}"
 fi
 
-if timeout 300 docker compose exec -T collector python -m collector healthcheck --verbose >/dev/null 2>&1; then
+# A recreated postgres takes a moment, so the check is retried before it fails.
+healthy_now() {
+    local i
+    for i in 1 2 3 4; do
+        timeout 300 docker compose exec -T collector python -m collector healthcheck --verbose >/dev/null 2>&1 && return 0
+        sleep "${NETMON_REFRESH_HEALTH_WAIT:-30}"
+    done
+    return 1
+}
+if healthy_now; then
     log "health check passed"
     HEALTH=ok
 else

@@ -129,14 +129,21 @@ free_disk_without_db() {
     # Docker: never while an update, refresh or rollback runs (an image it just
     # pulled is not yet the current one), and never the running image or the
     # rollback anchor.
-    if [[ -f "$REPO_DIR/lib/update-common.sh" ]] && ( . "$REPO_DIR/lib/update-common.sh"; update_lock_free ); then
-        local removed tag
-        tag="$(grep -E '^NETMON_IMAGE_TAG=' "$REPO_DIR/.env" 2>/dev/null | tail -1 | cut -d= -f2-)"
-        removed="$( . "$REPO_DIR/lib/update-common.sh"; prune_collector_images "$tag" "$(state_read "$LKG_FILE")")"
-        docker builder prune -f >/dev/null 2>&1 || true
-        log "  pruned ${removed:-0} old collector image(s) and the build cache"
+    # The prune HOLDS the update lock (taken without waiting) for as long as it
+    # runs, so an update cannot start pulling in the middle of it.
+    local removed=""
+    if [[ -f "$REPO_DIR/lib/update-common.sh" ]]; then
+        removed="$(
+            . "$REPO_DIR/lib/update-common.sh"
+            update_lock_take 0 || exit 0
+            prune_collector_images "$(image_tag_from_env "$REPO_DIR")" "$(state_read "$LKG_FILE")"
+            _docker builder prune -f >/dev/null 2>&1 || true
+        )"
+    fi
+    if [[ -n "$removed" ]]; then
+        log "  pruned $removed old collector image(s) and the build cache"
     else
-        log "  an update, refresh or rollback is running; image prune left for the next pass"
+        log "  an update, refresh or rollback is running (or the update lock is unavailable); image prune left for the next pass"
     fi
     ACTIONS=$((ACTIONS + 1))
 }

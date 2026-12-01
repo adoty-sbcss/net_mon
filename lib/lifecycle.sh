@@ -72,7 +72,7 @@ lifecycle_quick_rebuild() {
     # shellcheck source=update-common.sh
     . "$(dirname "${BASH_SOURCE[0]}")/update-common.sh"
     local tag
-    tag="$(grep -E '^NETMON_IMAGE_TAG=' .env 2>/dev/null | tail -1 | cut -d= -f2-)"
+    tag="$(image_tag_from_env .)"
     [[ -n "$tag" ]] || tag="$(git rev-parse HEAD)"
     printf '%s==>%s fetching collector image :%s...\n' "$C_INFO" "$C_OFF" "${tag:0:12}"
     # The image comes first: nothing is stopped until there is one to start.

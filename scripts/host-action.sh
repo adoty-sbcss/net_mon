@@ -192,16 +192,29 @@ else
 fi
 
 # The authoritative host-side allow-list. Anything not matched is refused + logged.
+# REL-8: restart, rebuild and rollback run holding the update lock, taken WITHOUT
+# waiting: this drain runs under the check-in lock, and an update holding the
+# update lock may be waiting for that one, so waiting here would deadlock both.
+# Busy = deferred, and reported as such.
+take_update_lock_or_defer() {
+    local rc=0
+    update_lock_take 0 || rc=$?
+    [ "$rc" -eq 0 ] && return 0
+    if [ "$rc" -eq 1 ]; then
+        log "ACTION $1 deferred: an update, weekly refresh or rollback is running"
+    else
+        log "ACTION $1 refused: cannot open the update lock $UPDATE_LOCK_FILE"
+    fi
+    return 1
+}
+
 run_action() {
     local action="$1"
     case "$action" in
         restart|host-restart)
             # Not under an update, weekly refresh or rollback (REL-8): deferred, and
             # reported, rather than restarting containers in the middle of one.
-            if ! update_lock_free; then
-                log "ACTION restart deferred: an update, weekly refresh or rollback is running"
-                return 1
-            fi
+            take_update_lock_or_defer restart || return 1
             log "ACTION restart: docker compose restart (no rebuild)"
             "${DC[@]}" restart 2>&1 | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done
             ;;
@@ -209,12 +222,9 @@ run_action() {
             # REL-8: "rebuild" re-fetches the CI image for the commit the box runs and
             # recreates on it; it builds only on a NETMON_ALLOW_LOCAL_BUILD box. The tag
             # comes from .env (what auto-update chose) or HEAD, never compose's default.
-            if ! update_lock_free; then
-                log "ACTION rebuild deferred: an update, weekly refresh or rollback is running"
-                return 1
-            fi
+            take_update_lock_or_defer rebuild || return 1
             local tag
-            tag="$(grep -E '^NETMON_IMAGE_TAG=' "$REPO_DIR/.env" 2>/dev/null | tail -1 | cut -d= -f2-)"
+            tag="$(image_tag_from_env "$REPO_DIR")"
             [ -n "$tag" ] || tag="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null)"
             log "ACTION rebuild: fetch collector image :${tag:0:12} + recreate (keeps DB/config/logs)"
             if ci_image_fetch "$tag"; then
@@ -230,7 +240,12 @@ run_action() {
                 return 1
             fi
             NETMON_IMAGE_TAG="$tag" "${DC[@]}" up -d --no-build --force-recreate --remove-orphans 2>&1 | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done
+            local up_rc="${PIPESTATUS[0]}"
             record_image_source
+            if [ "$up_rc" -ne 0 ]; then
+                log "  rebuild: recreate failed (rc=$up_rc)"
+                return 1
+            fi
             ;;
         reboot|host-reboot)
             log "ACTION reboot: rebooting host in 5s"
@@ -241,13 +256,10 @@ run_action() {
         rollback|host-rollback)
             # Deferred while an update holds the update lock: it is waiting for the
             # check-in lock this drain runs under, so waiting here would deadlock both.
-            if ! update_lock_free; then
-                log "ACTION rollback deferred: an update, weekly refresh or rollback is running"
-                return 1
-            fi
+            take_update_lock_or_defer rollback || return 1
             log "ACTION rollback: scripts/rollback.sh -> the rollback anchor (the passing release before this one)"
             if [ -x "$REPO_DIR/scripts/rollback.sh" ]; then
-                "$REPO_DIR/scripts/rollback.sh" 2>&1 | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done
+                "$REPO_DIR/scripts/rollback.sh" --lock-held 2>&1 | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done
             else
                 log "  rollback: scripts/rollback.sh missing or not executable"
                 return 1

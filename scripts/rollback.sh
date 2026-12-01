@@ -22,7 +22,8 @@
 # (or runs under the caller's, when auto-update.sh starts it).
 #
 # Exits 0 on success; 3 when the box is already on the target (nothing was rolled
-# back, so a broken box is still broken); other non-zero on failure (and leaves
+# back, so a broken box is still broken); 4 when the rolled-back release fails its
+# health check (current-sha is then NOT moved); other non-zero on failure (and leaves
 # the box in whatever state we reached — at worst, you re-run setup.sh).
 
 set -euo pipefail
@@ -35,12 +36,13 @@ SHA_FILE="$LKG_FILE"
 LATEST_SNAP="$SNAP_DIR/latest.sql.gz"
 ENV_FILE="$NETMON_ENV_FILE"
 TO_SHA=""
+UPDATE_LOCK_HELD_BY_CALLER=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --to) TO_SHA="${2:-}"; shift 2 || shift ;;
-        # Only auto-update.sh passes this: it holds the update lock on fd 9, which
+        # Only auto-update.sh passes this: it holds the update lock on fd 6, which
         # this process inherited.
-        --lock-held) UPDATE_LOCK_HELD=1; shift ;;
+        --lock-held) UPDATE_LOCK_HELD=1; UPDATE_LOCK_HELD_BY_CALLER=1; shift ;;
         *) echo "usage: $0 [--to <commit sha>]" >&2; exit 2 ;;
     esac
 done
@@ -122,6 +124,17 @@ update_lock_take 600 || lock_rc=$?
 if [[ "$lock_rc" -ne 0 ]]; then
     log "FATAL: another update, weekly refresh or rollback still holds the update lock after 10 minutes (or it cannot be opened); not rolling back now"
     exit 1
+fi
+# A rollback stops and restarts the collector, so no check-in may run beside it
+# (lock order: update, then check-in). Already held when auto-update.sh started us
+# (--lock-held) or when the check-in wrapper drains a dashboard rollback.
+if [[ "$UPDATE_LOCK_HELD_BY_CALLER" -eq 0 && "${NETMON_CHECKIN_LOCKED:-}" != "1" ]] && command -v flock >/dev/null 2>&1; then
+    CHECKIN_LOCK_FILE="${NETMON_LOCK_DIR:-/run/lock}/netmon-checkin.lock"
+    [[ -e "$CHECKIN_LOCK_FILE" ]] || ( umask 000; : >>"$CHECKIN_LOCK_FILE" ) 2>/dev/null || true
+    if ! { exec 8<"$CHECKIN_LOCK_FILE"; } 2>/dev/null || ! flock -w 600 8; then
+        log "FATAL: a check-in still holds the check-in lock after 10 minutes (or it cannot be opened); not rolling back now"
+        exit 1
+    fi
 fi
 
 log "=== NetMon rollback starting ==="
@@ -257,18 +270,25 @@ log "starting all containers..."
 "${DC[@]}" up -d --no-build >/dev/null
 record_image_source
 
-# Wait for collector to be reachable
-log "waiting for collector to come up..."
-for _ in 1 2 3 4 5 6 7 8 9 10; do
-    if "${DC[@]}" exec -T collector python -m collector --version >/dev/null 2>&1; then
+# The rolled-back release must be HEALTHY, not merely start: the blocking
+# readiness command, retried while the collector settles (up to ~5 minutes).
+log "waiting for the collector to pass its health check..."
+healthy=0
+for _ in $(seq 1 "${NETMON_ROLLBACK_HEALTH_TRIES:-10}"); do
+    if timeout 300 "${DC[@]}" exec -T collector python -m collector healthcheck --verbose >/dev/null 2>&1; then
+        healthy=1
         break
     fi
-    sleep 2
+    sleep "${NETMON_ROLLBACK_HEALTH_WAIT:-30}"
 done
+if [[ "$healthy" -ne 1 ]]; then
+    log "FATAL: rolled back to ${TARGET_SHA:0:8}, but its health check does not pass — the box needs attention"
+    exit 4
+fi
 
-# The target passed its post-update check when it last ran, so it is again the
-# release the box reports, and the one the next update rolls back to.
+# Healthy again on a commit that passed here before: it is the release the box
+# reports, and the one the next update rolls back to.
 state_write "$CURRENT_SHA_STATE" "$TARGET_SHA" || log "WARN: could not record current-sha"
 
-log "=== rollback complete; now on $(git -C "$REPO_DIR" rev-parse --short HEAD) ==="
+log "=== rollback complete; now on $(git -C "$REPO_DIR" rev-parse --short HEAD), health check passed ==="
 exit 0

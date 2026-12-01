@@ -42,7 +42,33 @@ REFUSED_SINCE_FILE="$NETMON_STATE_DIR/update-refused-since"
 # (auto-update.sh starting rollback.sh, or re-executing itself). Never through the
 # environment: an exported flag reaches every grandchild, including a queued
 # rollback drained by a check-in, which would then run unlocked mid-update.
-UPDATE_LOCK_HELD="${UPDATE_LOCK_HELD:-0}"
+UPDATE_LOCK_HELD=0
+
+# docker as the caller can run it: directly when this account may use the socket
+# (root, or in the docker group), else through passwordless sudo. A first install
+# has just added the user to the group, which this session does not have yet;
+# lib/docker.sh's `dc` makes the same choice for compose.
+# DOCKER_TIMEOUT=<seconds> bounds the call. `timeout` cannot run a shell function,
+# so it is applied here, around the real command.
+_docker() {
+    local t=()
+    [[ -n "${DOCKER_TIMEOUT:-}" ]] && t=(timeout "$DOCKER_TIMEOUT")
+    if [[ "$(id -u)" -eq 0 ]] || id -nG 2>/dev/null | tr ' ' '\n' | grep -qx docker; then
+        "${t[@]}" docker "$@"
+    else
+        "${t[@]}" sudo -n docker "$@"
+    fi
+}
+
+# The collector tag compose runs (the repo-root .env auto-update writes), or empty.
+# Never fails: callers run under set -euo pipefail, and a fresh checkout has no .env.
+image_tag_from_env() {
+    local dir="${1:-.}" v=""
+    if [[ -f "$dir/.env" ]]; then
+        v="$(grep -E '^NETMON_IMAGE_TAG=' "$dir/.env" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
+    fi
+    printf '%s' "${v//[$'\r\n\t ']/}"
+}
 
 # --- small helpers ---------------------------------------------------------
 
@@ -93,7 +119,7 @@ local_build_allowed() {
 #   0  this process holds the update lock (or its caller passed --lock-held)
 #   1  another update, refresh or rollback holds it
 #   2  the lock file cannot be opened at all
-# Holds fd 9 for the life of the process. Opened read-only and created once with
+# Holds fd 6 for the life of the process (host-action.sh uses 9 for its own lock). Opened read-only and created once with
 # umask 000, never re-created: the same rules as the check-in lock, so a root run
 # and a service-user run can both open it (fs.protected_regular).
 update_lock_take() {
@@ -103,11 +129,11 @@ update_lock_take() {
         ( umask 000; : >>"$UPDATE_LOCK_FILE" ) 2>/dev/null \
             || sudo -n sh -c "umask 000; : >>'$UPDATE_LOCK_FILE'" 2>/dev/null || true
     fi
-    if ! { exec 9<"$UPDATE_LOCK_FILE"; } 2>/dev/null; then
+    if ! { exec 6<"$UPDATE_LOCK_FILE"; } 2>/dev/null; then
         sudo -n chmod 0666 "$UPDATE_LOCK_FILE" 2>/dev/null || return 2
-        { exec 9<"$UPDATE_LOCK_FILE"; } 2>/dev/null || return 2
+        { exec 6<"$UPDATE_LOCK_FILE"; } 2>/dev/null || return 2
     fi
-    flock -w "${1:-0}" 9 || return 1
+    flock -w "${1:-0}" 6 || return 1
     UPDATE_LOCK_HELD=1
     return 0
 }
@@ -127,7 +153,7 @@ collector_image_ref() { printf '%s:%s' "$NETMON_COLLECTOR_IMAGE" "$1"; }
 # result with the compose `image:` name, so the name alone cannot tell.
 image_is_from_registry() {
     local n
-    n="$(docker image inspect --format '{{len .RepoDigests}}' "$(collector_image_ref "$1")" 2>/dev/null || echo 0)"
+    n="$(_docker image inspect --format '{{len .RepoDigests}}' "$(collector_image_ref "$1")" 2>/dev/null || echo 0)"
     [[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 ))
 }
 
@@ -140,7 +166,7 @@ ci_image_fetch() {
     local sha="$1" ref out
     ref="$(collector_image_ref "$sha")"
     IMAGE_FAIL_KIND=""
-    if timeout 600 docker pull --quiet "$ref" >/dev/null 2>&1; then
+    if DOCKER_TIMEOUT=600 _docker pull --quiet "$ref" >/dev/null 2>&1; then
         return 0
     fi
     # Offline, but pulled on an earlier night: still CI's image.
@@ -148,7 +174,7 @@ ci_image_fetch() {
         return 0
     fi
     # (inside `if`: callers run under set -e, where a failed assignment exits)
-    if out="$(timeout 120 docker manifest inspect "$ref" 2>&1)"; then
+    if out="$(DOCKER_TIMEOUT=120 _docker manifest inspect "$ref" 2>&1)"; then
         IMAGE_FAIL_KIND="unreachable"     # it exists; the pull itself failed
     elif printf '%s' "$out" | grep -qiE 'no such manifest|manifest unknown'; then
         IMAGE_FAIL_KIND="missing"         # only on a positive answer from the registry
@@ -164,9 +190,9 @@ ci_image_fetch() {
 # refresh rebuilt under the CI tag on every box, so the path lies on day one.
 running_image_source() {
     local img digest
-    img="$(docker inspect --format '{{.Image}}' netmon-collector 2>/dev/null || true)"
+    img="$(_docker inspect --format '{{.Image}}' netmon-collector 2>/dev/null || true)"
     [[ -n "$img" ]] || { printf 'unknown'; return 0; }
-    digest="$(docker image inspect --format '{{range .RepoDigests}}{{.}} {{end}}' "$img" 2>/dev/null | awk '{print $1}')"
+    digest="$(_docker image inspect --format '{{range .RepoDigests}}{{.}} {{end}}' "$img" 2>/dev/null | awk '{print $1}')"
     if [[ -n "$digest" ]]; then printf 'ci %s' "${digest##*@}"; else printf 'local-build'; fi
 }
 record_image_source() { state_write "$IMAGE_SOURCE_FILE" "$(running_image_source)" || true; }
@@ -221,21 +247,21 @@ prune_collector_images() {
     local keep_ids=" " sha id ref removed=0
     for sha in "$@"; do
         [[ -n "$sha" ]] || continue
-        id="$(docker image inspect --format '{{.Id}}' "$(collector_image_ref "$sha")" 2>/dev/null || true)"
+        id="$(_docker image inspect --format '{{.Id}}' "$(collector_image_ref "$sha")" 2>/dev/null || true)"
         [[ -n "$id" ]] && keep_ids+="$id "
     done
-    id="$(docker inspect --format '{{.Image}}' netmon-collector 2>/dev/null || true)"
+    id="$(_docker inspect --format '{{.Image}}' netmon-collector 2>/dev/null || true)"
     [[ -n "$id" ]] && keep_ids+="$id "
     while read -r ref id; do
         [[ -z "$ref" || "$ref" == *"<none>"* ]] && continue
         [[ "$keep_ids" == *" $id "* ]] && continue
-        if docker image rm "$ref" >/dev/null 2>&1; then
+        if _docker image rm "$ref" >/dev/null 2>&1; then
             removed=$((removed + 1))
         fi
     done < <(
-        docker image ls "$NETMON_COLLECTOR_IMAGE" --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}' 2>/dev/null || true
-        docker image ls netmon/collector --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}' 2>/dev/null || true
+        _docker image ls "$NETMON_COLLECTOR_IMAGE" --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}' 2>/dev/null || true
+        _docker image ls netmon/collector --no-trunc --format '{{.Repository}}:{{.Tag}} {{.ID}}' 2>/dev/null || true
     )
-    docker image prune -f >/dev/null 2>&1 || true
+    _docker image prune -f >/dev/null 2>&1 || true
     printf '%s' "$removed"
 }

@@ -11,6 +11,16 @@
 
 set -euo pipefail
 
+# REL-8: which commit's schema this dump holds. rollback.sh restores a snapshot only
+# onto that commit, so the label must be written HERE, next to the symlink, and only
+# when a dump was really made. auto-update.sh passes the commit it is leaving; by
+# hand it defaults to the checkout's HEAD (the release the box runs).
+SNAP_COMMIT=""
+if [[ "${1:-}" == "--commit" ]]; then SNAP_COMMIT="${2:-}"; fi
+if [[ -z "$SNAP_COMMIT" ]]; then
+    SNAP_COMMIT="$(git -C "$(cd "$(dirname "$0")/.." && pwd)" rev-parse HEAD 2>/dev/null || echo unknown)"
+fi
+
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SNAP_DIR="/var/lib/netmon/db-snapshots"
 RETENTION_DAYS="${NETMON_SNAPSHOT_RETENTION_DAYS:-7}"
@@ -102,7 +112,11 @@ if (( PRUNED > 0 )); then
     log "pruned $PRUNED old snapshot(s); kept $(ls "$SNAP_DIR"/netmon_*.sql.gz 2>/dev/null | wc -l)"
 fi
 
-# Update the "latest snapshot" symlink for rollback.sh to find easily.
+# Update the "latest snapshot" symlink for rollback.sh to find easily, and label it
+# with the commit it belongs to (latest.sha) in the same breath.
 ln -sfn "$(basename "$TARGET")" "$SNAP_DIR/latest.sql.gz"
+{ printf '%s\n' "$SNAP_COMMIT" >"$SNAP_DIR/latest.sha"; } 2>/dev/null \
+    || printf '%s\n' "$SNAP_COMMIT" | sudo -n tee "$SNAP_DIR/latest.sha" >/dev/null 2>&1 \
+    || log "WARN: could not label the snapshot with its commit; rollback will not restore it"
 
 exit 0
