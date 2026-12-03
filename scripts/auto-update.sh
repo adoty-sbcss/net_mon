@@ -713,9 +713,12 @@ fi
 # cannot be measured) verifies with the health check alone: a dashboard or WAN blip
 # must not turn "nothing changed" into a failed update.
 CHECKIN_GATE=0
+# Why the check-in does not gate tonight, for the result line the dashboard shows.
+GATE_WHY="nothing new to install, so no check-in gate"
 if [[ "$RECOVERING" -eq 1 ]]; then
     # The baseline was taken before the interrupted run's reset; keep its verdict.
     CHECKIN_GATE="$INFLIGHT_GATE"
+    GATE_WHY="finishing an interrupted update whose baseline could not check in"
     [[ "$CHECKIN_GATE" == 1 ]] && log "pre-update: the interrupted run's baseline checked in, so ${LOCAL:0:8} must too"
 elif [[ "$TARGET_CHANGED" -eq 1 ]]; then
     CHECKIN_GATE=1
@@ -723,6 +726,7 @@ elif [[ "$TARGET_CHANGED" -eq 1 ]]; then
         log "pre-update: ${LOCAL:0:8} checks in, so the new release must too"
     else
         CHECKIN_GATE=0
+        GATE_WHY="the dashboard was unreachable before the update too"
         log "pre-update: ${LOCAL:0:8} cannot check in either (dashboard or network down?); tonight the post-update check is the health check alone"
     fi
 fi
@@ -868,7 +872,7 @@ record_image_source
 IMAGE_SOURCE="$(state_read "$IMAGE_SOURCE_FILE")"; IMAGE_SOURCE="${IMAGE_SOURCE%% *}"
 VERIFIED_BY="healthcheck and check-in"
 if [[ "$CHECKIN_GATE" -eq 0 ]]; then
-    VERIFIED_BY="healthcheck only (the dashboard was unreachable before the update too)"
+    VERIFIED_BY="healthcheck only (${GATE_WHY})"
     log "healthcheck passed; not gating on check-in tonight"
 else
     log "healthcheck passed; checking in with the dashboard"

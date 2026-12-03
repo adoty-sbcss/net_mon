@@ -260,6 +260,7 @@ def test_dashboard_down_before_and_after_does_not_blame_the_release(box: dict) -
     r = run_update(box)
     assert r["result"]["status"] == "ok", r["out"]
     assert "healthcheck only" in r["result"]["reason"]
+    assert "unreachable before the update" in r["result"]["reason"]
     assert head(box) == box["b"]
     assert state(box, "failed-shas") == ""
 
@@ -367,6 +368,9 @@ def test_a_no_change_night_does_not_fail_on_a_dashboard_blip(box: dict) -> None:
     r = run_update(box)
     assert r["result"]["status"] == "ok", r["out"]
     assert "healthcheck only" in r["result"]["reason"]
+    # A quiet night says so, rather than blaming a dashboard outage it never measured.
+    assert "nothing new to install" in r["result"]["reason"], r["result"]["reason"]
+    assert "unreachable" not in r["result"]["reason"]
 
 
 def test_a_pushed_config_is_loaded_and_checked_in_again(box: dict) -> None:
