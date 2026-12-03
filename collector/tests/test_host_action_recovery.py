@@ -22,6 +22,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HOST_ACTION = REPO_ROOT / "scripts" / "host-action.sh"
 CHECKIN_SH = REPO_ROOT / "scripts" / "netmon-checkin.sh"
+# Where the wrapper RUNS the check-in (REL-11: through the collector, or a one-off).
+CHECKIN_RUN = 'out="$("${CHECKIN_CMD[@]}" 2>&1)"'
 
 
 def _bash() -> str:
@@ -627,10 +629,10 @@ def test_checkin_stamps_before_the_checkin_and_serialises_itself() -> None:
     text = CHECKIN_SH.read_text(encoding="utf-8")
     assert 'CHECKIN_LOCK="${NETMON_LOCK_DIR:-/run/lock}/netmon-checkin.lock"' in text
     lock = text.index('exec 8<"$CHECKIN_LOCK"')
-    assert text.index("export NETMON_CHECKIN_LOCKED=1") < text.index("exec -T collector python -m collector checkin")
-    assert lock < text.index("exec -T collector python -m collector checkin")
+    assert text.index("export NETMON_CHECKIN_LOCKED=1") < text.index(CHECKIN_RUN)
+    assert lock < text.index(CHECKIN_RUN)
     stamp = text.index("if ! host_action --stamp")
-    checkin = text.index("exec -T collector python -m collector checkin")
+    checkin = text.index(CHECKIN_RUN)
     assert lock < stamp < checkin
     # every host-action call goes through host_action, which drops the lock fd
     assert '"$REPO_DIR/scripts/host-action.sh" "$@" 8>&-' in text
@@ -777,7 +779,7 @@ def test_checkin_marks_the_backlog_when_the_pre_stamp_fails() -> None:
     pre = pre[: pre.index("\nfi\n")]
     assert 'export NETMON_BACKLOG_LINES="$backlog"' in pre
     assert "backlog=999999" in pre                                # unreadable: all old
-    assert text.index("if ! host_action --stamp") < text.index("exec -T collector python -m collector checkin")
+    assert text.index("if ! host_action --stamp") < text.index(CHECKIN_RUN)
 
 
 def test_an_undated_backlog_expires_instead_of_taking_the_fresh_mtime(st: Path) -> None:

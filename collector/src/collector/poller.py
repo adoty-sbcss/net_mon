@@ -7,6 +7,7 @@ from typing import Any
 
 import structlog
 
+from . import liveness
 from .config import get_settings
 from .db import purge_heavy_snmp_polls, purge_old_scans, recent_network_scan
 from .discovery import device_config, dhcp_server
@@ -91,8 +92,12 @@ def run_poller() -> None:
     while not _stop:
         try:
             tick()
+            liveness.record_tick()
         except Exception as exc:  # pragma: no cover — keep loop alive
             log.exception("poller tick failed", error=str(exc))
+            # REL-11: alive but not scanning (e.g. the database is down) shows as a
+            # recent tick with an error and an old last successful scan.
+            liveness.record_tick(str(exc))
         # Sleep in small slices so SIGTERM is handled quickly.
         for _ in range(settings.poll_interval):
             if _stop:

@@ -315,7 +315,7 @@ def _checkin_harness(monkeypatch, tmp_path, *, checkin_ok, resp_watch=None):
     monkeypatch.setattr(checkin, "RESULT_SPOOL_DIR", tmp_path / "spool")
     monkeypatch.setattr(checkin, "get_settings", lambda: settings)
     monkeypatch.setattr(checkin, "_current_token", lambda _s: "tok")
-    monkeypatch.setattr(checkin, "wait_for_db", lambda *a, **k: None)
+    monkeypatch.setattr(checkin, "_db_status", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(checkin, "_read_applied_version", lambda: 7)
     monkeypatch.setattr(checkin, "_local_net", lambda: ("10.0.0.50", "eth0", "10.0.0.0/24"))
     monkeypatch.setattr(checkin, "_current_sha", lambda: "abc")

@@ -94,11 +94,6 @@ drain_leftover_host_actions() {
         | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done || true
 }
 
-if ! "${DC[@]}" ps --status running 2>/dev/null | grep -q netmon-collector; then
-    log "collector not running; skipping check-in"
-    exit 0
-fi
-
 # One check-in (or host action) at a time. The timer's oneshot already serialises
 # itself, but a manual check-in or host-action.sh run beside it would let the queue
 # be appended to while a drain rewrites it. The same lock host-action.sh takes
@@ -134,6 +129,40 @@ if command -v flock >/dev/null 2>&1; then
     fi
 fi
 
+# REL-11: the check-in is the box's line to the dashboard even when its data side
+# is broken. Probed AFTER the lock: an update or rollback holding it may have
+# recreated the collector meanwhile. With the collector running, check in through
+# it (exec); otherwise in a one-off container of the same image, with no deps (so a
+# stopped or broken postgres does not block it). The one-off never builds: if the
+# image is not on the box, there is nothing to run, and the box skips.
+ONESHOT_NAME="netmon-checkin-oneshot"   # must not contain "netmon-collector" (the probes grep it)
+if "${DC[@]}" ps --status running 2>/dev/null | grep -q netmon-collector; then
+    CHECKIN_CMD=("${DC[@]}" exec -T collector python -m collector checkin)
+else
+    img="$("${DC[@]}" config --images collector 2>/dev/null | head -1)"
+    image_present() {
+        [ -n "$img" ] || return 1
+        docker image inspect "$img" >/dev/null 2>&1 || sudo -n docker image inspect "$img" >/dev/null 2>&1
+    }
+    if ! image_present; then
+        log "collector not running and its image ${img:-?} is not on this box; skipping check-in"
+        exit 0
+    fi
+    log "collector not running; checking in from a one-off container"
+    docker rm -f "$ONESHOT_NAME" >/dev/null 2>&1 || sudo -n docker rm -f "$ONESHOT_NAME" >/dev/null 2>&1 || true
+    CHECKIN_CMD=("${DC[@]}" run --rm -T --no-deps --name "$ONESHOT_NAME" -e NETMON_CHECKIN_ONESHOT=1 collector checkin)
+fi
+
+# Recreate the collector so it loads the new env. Postgres first (depends_on), and
+# when that fails (a broken database), the collector alone: it waits for its
+# database itself (REL-11), so the box keeps checking in and reports the database
+# down instead of losing its collector to a failed start.
+recreate_collector() {
+    "${DC[@]}" up -d --no-build --force-recreate collector >/dev/null 2>&1 && return 0
+    log "recreate with postgres failed; recreating the collector alone"
+    "${DC[@]}" up -d --no-build --force-recreate --no-deps collector >/dev/null 2>&1
+}
+
 # Date whatever is already queued BEFORE this check-in can append, so a request
 # left from an earlier cycle (or an old box's stuck one) keeps its own age. If that
 # fails, tell the drain how many lines were already there: undated, they are
@@ -147,7 +176,7 @@ if [ -n "$HOST_ACTIONS_OK" ] && [ -s "$HOST_ACTION_REQUEST" ]; then
     fi
 fi
 
-out="$("${DC[@]}" exec -T collector python -m collector checkin 2>&1)"
+out="$("${CHECKIN_CMD[@]}" 2>&1)"
 rc=$?
 while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done <<< "$out"
 
@@ -165,7 +194,7 @@ if [ "$rc" = "10" ]; then
     # netmon.env is NOT picked up. `up -d --force-recreate` rebuilds the
     # container with the new environment.
     log "config changed; recreating collector to load new env"
-    if "${DC[@]}" up -d --no-build --force-recreate collector >/dev/null 2>&1; then
+    if recreate_collector; then
         log "collector recreated"
     else
         log "collector recreate FAILED"
@@ -181,7 +210,7 @@ elif [ "$rc" = "11" ]; then
     # the post-update healthcheck + auto-rollback. We must NOT run the update
     # inline: it rebuilds the very stack our `compose exec ... checkin` just used.
     log "dashboard requested update; recreating collector, then triggering auto-update"
-    if "${DC[@]}" up -d --no-build --force-recreate collector >/dev/null 2>&1; then
+    if recreate_collector; then
         log "collector recreated (any pushed config applied)"
     else
         log "collector recreate FAILED"
@@ -212,7 +241,7 @@ elif [ "$rc" = "12" ]; then
     # implies the config-recreate of 10, so apply any pushed config first, then
     # hand the action(s) to scripts/host-action.sh (the host-side allow-list).
     log "host action requested; recreating collector, then draining host-action queue"
-    if "${DC[@]}" up -d --no-build --force-recreate collector >/dev/null 2>&1; then
+    if recreate_collector; then
         log "collector recreated (any pushed config applied)"
     else
         log "collector recreate FAILED"
