@@ -277,7 +277,7 @@ fi
 
 log "starting all containers..."
 "${DC[@]}" up -d --no-build >/dev/null
-record_image_source
+record_image_source "$TARGET_SHA"
 
 # The rolled-back release must be HEALTHY, not merely start: the blocking
 # readiness command, retried while the collector settles (up to ~5 minutes).

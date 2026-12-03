@@ -73,6 +73,9 @@ def test_ci_publishes_immutable_image_only_after_main_ci_passes() -> None:
     assert "\n  workflow_dispatch" not in BUILD_WORKFLOW
     assert "imagetools inspect \"$IMAGE:$COMMIT_SHA\"" in BUILD_WORKFLOW
     assert "if: steps.exists.outputs.published != 'true'" in BUILD_WORKFLOW
+    # An unclear registry answer fails the run; one publish per commit at a time.
+    assert "cannot tell whether" in BUILD_WORKFLOW
+    assert "group: publish-collector-${{ github.event.workflow_run.head_sha }}" in BUILD_WORKFLOW
     assert "org.opencontainers.image.revision=${{ env.COMMIT_SHA }}" in BUILD_WORKFLOW
     assert "${{ env.IMAGE }}:${{ env.COMMIT_SHA }}" in BUILD_WORKFLOW
 

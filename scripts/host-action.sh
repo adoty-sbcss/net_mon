@@ -241,7 +241,7 @@ run_action() {
             fi
             NETMON_IMAGE_TAG="$tag" "${DC[@]}" up -d --no-build --force-recreate --remove-orphans 2>&1 | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done
             local up_rc="${PIPESTATUS[0]}"
-            record_image_source
+            record_image_source "$tag"
             if [ "$up_rc" -ne 0 ]; then
                 log "  rebuild: recreate failed (rc=$up_rc)"
                 return 1

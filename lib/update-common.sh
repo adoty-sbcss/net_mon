@@ -110,11 +110,13 @@ netmon_env_value() {
 # True only when this box is explicitly allowed to build the collector itself.
 # The environment wins (a first install has no env file yet), then the env file.
 #
-# local_build_allowed [sha]: never for a commit whose image is pinned by digest
+# local_build_allowed: never while the box is pinned to a release by digest
 # (REL-9). A digest pin names the exact bytes the fleet must run; a box that cannot
-# fetch them waits, rather than building something else under the commit's tag.
+# fetch them waits, rather than building something else. Not keyed on the commit
+# being built: a checkout and an image tag can disagree mid-update (Codex review),
+# so ANY digest pin turns local builds off. (The optional argument is ignored.)
 local_build_allowed() {
-    [[ -n "${1:-}" ]] && pinned_digest_for "$1" >/dev/null && return 1
+    digest_pin_set && return 1
     local v="${NETMON_ALLOW_LOCAL_BUILD:-}"
     [[ -n "$v" ]] || v="$(netmon_env_value NETMON_ALLOW_LOCAL_BUILD)"
     case "${v,,}" in 1|true|yes|on) return 0 ;; esac
@@ -178,6 +180,13 @@ pinned_digest_for() {
     [[ "$v" =~ ^([0-9a-f]{40})@(sha256:[0-9a-f]{64})$ ]] || return 1
     [[ "${BASH_REMATCH[1]}" == "$want" ]] || return 1
     printf '%s' "${BASH_REMATCH[2]}"
+}
+
+# Is the box pinned to a release by digest at all (a well-formed value)?
+digest_pin_set() {
+    local v="${NETMON_UPDATE_IMAGE_DIGEST:-}"
+    [[ -n "$v" ]] || v="$(netmon_env_value NETMON_UPDATE_IMAGE_DIGEST)"
+    [[ "$v" =~ ^[0-9a-f]{40}@sha256:[0-9a-f]{64}$ ]]
 }
 
 # Does the local image <ref> carry the registry digest <digest> among its
@@ -252,6 +261,8 @@ ci_image_fetch() {
 # from the registry, "local-build" when it was built here (no registry digest).
 # Read from the container, not from the path a script took: the old weekly
 # refresh rebuilt under the CI tag on every box, so the path lies on day one.
+# running_image_source [sha]: <sha> is the commit the container now runs (the
+# update's target), which may not be current-sha yet; defaults to current-sha.
 running_image_source() {
     local img digest
     img="$(_docker inspect --format '{{.Image}}' netmon-collector 2>/dev/null || true)"
@@ -260,14 +271,15 @@ running_image_source() {
     # report the pinned one when it is among them, else the first.
     local all pin cur
     all="$(_docker image inspect --format '{{range .RepoDigests}}{{.}} {{end}}' "$img" 2>/dev/null || true)"
-    cur="$(state_read "$CURRENT_SHA_STATE" 2>/dev/null || true)"
+    cur="${1:-}"
+    [[ -n "$cur" ]] || cur="$(state_read "$CURRENT_SHA_STATE" 2>/dev/null || true)"
     digest="$(printf '%s' "$all" | awk '{print $1}')"
     if [[ -n "$cur" ]] && pin="$(pinned_digest_for "$cur")" && [[ " $all" == *"@${pin} "* ]]; then
         digest="x@${pin}"
     fi
     if [[ -n "$digest" ]]; then printf 'ci %s' "${digest##*@}"; else printf 'local-build'; fi
 }
-record_image_source() { state_write "$IMAGE_SOURCE_FILE" "$(running_image_source)" || true; }
+record_image_source() { state_write "$IMAGE_SOURCE_FILE" "$(running_image_source "${1:-}")" || true; }
 
 # --- commits that failed here ----------------------------------------------
 

@@ -539,3 +539,12 @@ def test_the_fetch_records_mains_tip_for_the_dashboard(box: dict) -> None:
     images(box, box["a"])
     run_update(box)
     assert state(box, "main-tip") == box["b"]
+
+
+def test_any_digest_pin_turns_local_builds_off_even_for_another_commit(box: dict) -> None:
+    # Codex review: the build guard must not trust that the tag names the checkout.
+    images(box, box["a"])
+    pin_with_digest(box, "f" * 40, extra="NETMON_ALLOW_LOCAL_BUILD=1\n")
+    box["envf"].write_text(box["envf"].read_text().replace(f"NETMON_UPDATE_REF={box['b']}\n", ""))
+    r = run_update(box)
+    assert "compose build" not in calls(box), r["out"]

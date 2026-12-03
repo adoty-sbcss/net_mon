@@ -24,10 +24,15 @@ permissions:
   contents: read
   packages: write
 
-# No concurrency group on purpose: GitHub replaces a PENDING run in a group, so a
-# queued publish for the newest commit could be dropped and that commit would get
-# no image (auto-update needs one for every main commit). Alias ordering is
-# handled by moving the aliases in a final step that re-checks main's tip.
+# One publish per COMMIT at a time (REL-9: a commit is published once, and the
+# check below must not race a second publish of the same commit). Grouped by the
+# commit, so different commits still publish in parallel and none is dropped: a
+# group replaces only a PENDING run for the same commit, which publishes the same
+# thing. Alias ordering is handled by moving the aliases in a final step that
+# re-checks main's tip.
+concurrency:
+  group: publish-collector-${{ github.event.workflow_run.head_sha }}
+  cancel-in-progress: false
 
 env:
   IMAGE: ghcr.io/adoty-sbcss/netmon-collector
@@ -84,11 +89,16 @@ jobs:
       - name: Skip the build if this commit is already published
         id: exists
         run: |
-          if docker buildx imagetools inspect "$IMAGE:$COMMIT_SHA" >/dev/null 2>&1; then
+          # Build only on a positive "not found": an unclear answer (timeout, auth,
+          # registry 5xx) fails the run rather than risk replacing pinned bytes.
+          if out="$(docker buildx imagetools inspect "$IMAGE:$COMMIT_SHA" 2>&1)"; then
             echo "published=true" >> "$GITHUB_OUTPUT"
             echo "::notice::$IMAGE:$COMMIT_SHA already exists; not rebuilding it"
-          else
+          elif printf '%s' "$out" | grep -qiE 'not found|manifest unknown|name unknown'; then
             echo "published=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::cannot tell whether $IMAGE:$COMMIT_SHA exists: $out"
+            exit 1
           fi
 
       - name: Build & push (linux/amd64 — field boxes are all x86-64)
@@ -123,8 +133,13 @@ jobs:
       - name: Summary
         env:
           ALIASES: ${{ steps.aliases.outputs.result }}
+          PUBLISHED: ${{ steps.exists.outputs.published }}
         run: |
-          echo "Pushed: \`${IMAGE}:${COMMIT_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$PUBLISHED" = true ]; then
+            echo "Already published (not rebuilt): \`${IMAGE}:${COMMIT_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Pushed: \`${IMAGE}:${COMMIT_SHA}\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "Aliases :canary/:stable: $ALIASES" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "If this is the first run, make the package PUBLIC in GHCR package settings." >> "$GITHUB_STEP_SUMMARY"

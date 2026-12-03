@@ -871,7 +871,7 @@ healthy() { timeout 300 docker compose exec -T collector python -m collector hea
 if ! healthy; then
     roll_back "post-update healthcheck failed" yes
 fi
-record_image_source
+record_image_source "$NEW_HEAD"
 IMAGE_SOURCE="$(state_read "$IMAGE_SOURCE_FILE")"; IMAGE_SOURCE="${IMAGE_SOURCE%% *}"
 VERIFIED_BY="healthcheck and check-in"
 if [[ "$CHECKIN_GATE" -eq 0 ]]; then
