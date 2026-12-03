@@ -734,6 +734,13 @@ elif [[ "$TARGET_CHANGED" -eq 1 ]]; then
     fi
 fi
 
+# 3a'''. The baseline check-in can apply new config, including a digest pin (REL-9),
+# after the gate above chose to build locally. A digest pin turns local builds off,
+# so ask again now, before the snapshot and the checkout move.
+if [[ "$IMAGE_SOURCE" == "local-build" ]] && ! local_build_allowed "$IMAGE_TAG"; then
+    refuse "a digest-pinned release arrived with this run's check-in, so ${REMOTE:0:8} is not built here; the next run fetches the pinned image"
+fi
+
 # 3b. pg_dump. Skip silently if the script isn't present (very old clones).
 # db-snapshot.sh labels the dump with the commit it belongs to (latest.sha) when,
 # and only when, it really made one; rollback.sh restores it only onto that commit.

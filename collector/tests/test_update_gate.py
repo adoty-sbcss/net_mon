@@ -103,6 +103,9 @@ case "$1" in
     if [[ "$1" == exec && "$*" == *"collector checkin"* && -f "$STUB_DIR/checkin_fail_on" ]]; then
       [[ "$(cat "$STUB_DIR/checkin_fail_on")" == "$here" ]] && exit 1
     fi
+    if [[ "$1" == exec && "$*" == *"collector checkin"* && -f "$STUB_DIR/checkin_writes" ]]; then
+      cat "$STUB_DIR/checkin_writes" >> "$NETMON_ENV_FILE"; rm -f "$STUB_DIR/checkin_writes"
+    fi
     if [[ "$1" == exec && "$*" == *"collector checkin"* ]]; then
       seq="$(cat "$STUB_DIR/checkin_rc")"; first="${seq%%,*}"
       [[ "$seq" == *,* ]] && printf '%s' "${seq#*,}" > "$STUB_DIR/checkin_rc"
@@ -548,3 +551,14 @@ def test_any_digest_pin_turns_local_builds_off_even_for_another_commit(box: dict
     box["envf"].write_text(box["envf"].read_text().replace(f"NETMON_UPDATE_REF={box['b']}\n", ""))
     r = run_update(box)
     assert "compose build" not in calls(box), r["out"]
+
+
+def test_a_digest_pin_arriving_with_the_baseline_checkin_stops_a_local_build(box: dict) -> None:
+    # Codex re-check: the gate chose a local build, then the baseline check-in applied a pin.
+    images(box, box["a"])                                   # no CI image for B
+    box["envf"].write_text("NETMON_UPDATE_CHANNEL=stable\nNETMON_ALLOW_LOCAL_BUILD=1\n")
+    (box["stub"] / "checkin_writes").write_text(f"NETMON_UPDATE_IMAGE_DIGEST={'f' * 40}@sha256:{DIGEST_HEX}\n")
+    r = run_update(box)
+    assert "digest-pinned release arrived" in r["result"]["reason"], r["out"]
+    assert "compose build" not in calls(box), r["out"]
+    assert head(box) == box["a"]
