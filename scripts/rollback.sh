@@ -168,7 +168,7 @@ log "fetching the collector image for :${TARGET_SHA:0:8}..."
 ROLLBACK_IMAGE_SOURCE="ci"
 if ci_image_fetch "$TARGET_SHA"; then
     log "  CI image present"
-elif local_build_allowed; then
+elif local_build_allowed "$TARGET_SHA"; then
     ROLLBACK_IMAGE_SOURCE="local-build"
     log "  no CI image (${IMAGE_FAIL_KIND}); NETMON_ALLOW_LOCAL_BUILD is set, so it is built after the checkout moves"
 else

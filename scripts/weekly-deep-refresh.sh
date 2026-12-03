@@ -63,7 +63,7 @@ else
     fi
 fi
 
-if local_build_allowed; then
+if local_build_allowed "$TAG"; then
     ref="$(collector_image_ref "$TAG")"
     docker image tag "$ref" "$NETMON_COLLECTOR_IMAGE:pre-refresh" 2>/dev/null || true
     log "NETMON_ALLOW_LOCAL_BUILD: rebuilding collector :${TAG:0:12} with fresh packages (previous image kept as :pre-refresh)"
@@ -93,7 +93,7 @@ if healthy_now; then
 else
     HEALTH=failed
     log "ERROR: health check FAILED after the refresh"
-    if local_build_allowed && docker image inspect "$NETMON_COLLECTOR_IMAGE:pre-refresh" >/dev/null 2>&1; then
+    if local_build_allowed "$TAG" && docker image inspect "$NETMON_COLLECTOR_IMAGE:pre-refresh" >/dev/null 2>&1; then
         log "restoring the pre-refresh collector image"
         docker image tag "$NETMON_COLLECTOR_IMAGE:pre-refresh" "$(collector_image_ref "$TAG")" 2>/dev/null || true
         timeout 300 docker compose up -d --no-build --force-recreate collector >/dev/null 2>&1 || log "ERROR: restoring the previous image failed"

@@ -56,9 +56,12 @@ DOCKER_STUB = r"""#!/usr/bin/env bash
 #   images      one tag per line that "the registry" has
 #   calls       every invocation, one per line
 #   health      "ok" or "fail"     checkin_rc  exit code of `collector checkin`
+#   images may also hold a digest's hex: "the registry has IMAGE@sha256:<hex>"
+#   local_digests  hex digests already on the box (REL-9)
 echo "docker $*" >> "$STUB_DIR/calls"
 has() { grep -qx "$1" "$STUB_DIR/images" 2>/dev/null; }
 case "$1" in
+  tag) exit 0 ;;
   pull)
     ref="${@: -1}"; tag="${ref##*:}"
     has "$tag" && exit 0
@@ -70,6 +73,13 @@ case "$1" in
   image)
     case "$2" in
       inspect)
+        if [[ "$*" == *"range .RepoDigests"* ]]; then
+          cat "$STUB_DIR/repodigests" 2>/dev/null; exit 0
+        fi
+        if [[ "$*" == *"{{.Id}}"* && "${@: -1}" == *@sha256:* ]]; then
+          ref="${@: -1}"; grep -qx "${ref##*:}" "$STUB_DIR/local_digests" 2>/dev/null && exit 0
+          exit 1
+        fi
         if [[ "$*" == *RepoDigests* ]]; then
           # Pulled earlier from the registry only if the registry has it.
           ref="${@: -1}"; tag="${ref##*:}"; has "$tag" && echo 1 || echo 0; exit 0
@@ -461,3 +471,71 @@ def test_recovery_finishes_the_interrupted_release_before_a_newer_target(box: di
     assert head(box) == box["b"]
     assert state(box, "current-sha") == box["b"]
     assert not (box["state"] / "update-in-flight").exists()
+
+
+# --- REL-9: a pinned release's image is fetched by its digest -------------------
+
+DIGEST_HEX = "d" * 64
+
+
+def pin_with_digest(box: dict, sha: str, hex_: str = DIGEST_HEX, extra: str = "") -> None:
+    box["envf"].write_text(
+        f"NETMON_UPDATE_CHANNEL=stable\nNETMON_UPDATE_REF={box['b']}\n"
+        f"NETMON_UPDATE_IMAGE_DIGEST={sha}@sha256:{hex_}\n{extra}"
+    )
+
+
+def test_a_digest_pin_pulls_exactly_that_digest_and_tags_it_as_the_commit(box: dict) -> None:
+    images(box, box["a"], box["b"], DIGEST_HEX)
+    pin_with_digest(box, box["b"])
+    r = run_update(box)
+    assert r["result"]["status"] == "ok", r["out"]
+    assert head(box) == box["b"]
+    c = calls(box)
+    assert f"pull --quiet {IMAGE}@sha256:{DIGEST_HEX}" in c, c
+    assert f"tag {IMAGE}@sha256:{DIGEST_HEX} {IMAGE}:{box['b']}" in c, c
+    assert f"pull --quiet {IMAGE}:{box['b']}" not in c, c   # never the tag alone
+
+
+def test_a_digest_the_registry_does_not_have_is_refused_even_though_the_tag_exists(box: dict) -> None:
+    images(box, box["a"], box["b"])                  # :b exists, the pinned digest does not
+    pin_with_digest(box, box["b"])
+    r = run_update(box)
+    assert r["result"]["status"] == "failed", r["out"]   # a pin's refusal is failed
+    assert "no CI image published" in r["result"]["reason"]
+    assert head(box) == box["a"]
+    assert "compose up" not in calls(box)
+
+
+def test_offline_an_image_already_here_with_the_pinned_digest_is_used(box: dict) -> None:
+    images(box, box["a"])                            # registry unreachable for the digest
+    (box["stub"] / "local_digests").write_text(DIGEST_HEX + "\n")
+    pin_with_digest(box, box["b"])
+    r = run_update(box)
+    assert r["result"]["status"] == "ok", r["out"]
+    assert f"tag {IMAGE}@sha256:{DIGEST_HEX} {IMAGE}:{box['b']}" in calls(box)
+
+
+def test_a_digest_pinned_for_another_commit_is_ignored(box: dict) -> None:
+    images(box, box["a"], box["b"])
+    pin_with_digest(box, box["a"])                   # left over from an older pin
+    r = run_update(box)
+    assert r["result"]["status"] == "ok", r["out"]
+    c = calls(box)
+    assert f"pull --quiet {IMAGE}:{box['b']}" in c, c
+    assert "@sha256:" not in c, c
+
+
+def test_a_digest_pin_is_never_built_locally(box: dict) -> None:
+    images(box, box["a"], box["b"])
+    pin_with_digest(box, box["b"], extra="NETMON_ALLOW_LOCAL_BUILD=1\n")
+    r = run_update(box)
+    assert r["result"]["status"] == "failed", r["out"]
+    assert "compose build" not in calls(box)
+    assert head(box) == box["a"]
+
+
+def test_the_fetch_records_mains_tip_for_the_dashboard(box: dict) -> None:
+    images(box, box["a"])
+    run_update(box)
+    assert state(box, "main-tip") == box["b"]

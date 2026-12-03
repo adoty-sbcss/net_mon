@@ -17,7 +17,8 @@ on:
     workflows: [CI]
     types: [completed]
     branches: [main]
-  workflow_dispatch: {}
+  # No workflow_dispatch (REL-9): a manual run published main's tip whether or not
+  # CI had passed for it. To retry a failed publish, re-run this workflow's own run.
 
 permissions:
   contents: read
@@ -30,7 +31,7 @@ permissions:
 
 env:
   IMAGE: ghcr.io/adoty-sbcss/netmon-collector
-  COMMIT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+  COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}
 
 jobs:
   build:
@@ -40,11 +41,9 @@ jobs:
     # would pass it. CI runs on pull_request too, so without the event and
     # head-repository checks a fork's code could be built with this job's
     # packages:write token and pushed as :stable, which every fresh install pulls.
-    # A manual dispatch publishes main only, for the same reason. This `if` is a
-    # coarse filter (string comparison here ignores case); the step below checks
-    # the ref exactly and that the commit is still on main.
+    # This `if` is a coarse filter (string comparison here ignores case); the step
+    # below checks that the commit is still on main.
     if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_run' &&
        github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.event == 'push' &&
@@ -63,12 +62,7 @@ jobs:
       # main commit gets its immutable :<sha> image; the aliases move last.
       - name: Confirm the commit is on main
         id: main
-        env:
-          EVENT: ${{ github.event_name }}
         run: |
-          if [ "$EVENT" = workflow_dispatch ] && [ "$GITHUB_REF" != refs/heads/main ]; then
-            echo "::error::manual publish runs from refs/heads/main only (got $GITHUB_REF)"; exit 1
-          fi
           git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
           tip=$(git rev-parse refs/remotes/origin/main)
           if ! git merge-base --is-ancestor "$COMMIT_SHA" "$tip"; then
@@ -85,7 +79,20 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # REL-9: a commit's image is published once. The dashboard pins releases by
+      # the digest of :<sha>; a re-run must not replace those bytes with a rebuild.
+      - name: Skip the build if this commit is already published
+        id: exists
+        run: |
+          if docker buildx imagetools inspect "$IMAGE:$COMMIT_SHA" >/dev/null 2>&1; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::$IMAGE:$COMMIT_SHA already exists; not rebuilding it"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build & push (linux/amd64 — field boxes are all x86-64)
+        if: steps.exists.outputs.published != 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: ./collector
@@ -93,6 +100,7 @@ jobs:
           platforms: linux/amd64
           push: true
           tags: ${{ env.IMAGE }}:${{ env.COMMIT_SHA }}
+          labels: org.opencontainers.image.revision=${{ env.COMMIT_SHA }}
           cache-from: type=gha
           # A refused cache write must not fail a run whose image already pushed.
           cache-to: type=gha,mode=max,ignore-error=true

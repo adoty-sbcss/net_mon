@@ -231,6 +231,10 @@ your own data-classification and student-privacy obligations.
     be resolved, or is not on `main`, the box **stays on the commit it is running** and does not
     update; the reason is reported to the dashboard as a failed update and
     logged (`journalctl -u netmon-update`). It never falls back to `main`.
+    With a pin the dashboard also sends `NETMON_UPDATE_IMAGE_DIGEST=<commit>@sha256:<digest>`,
+    read from the registry when the release was pinned: that commit's image is
+    pulled by that exact digest, so a re-published tag cannot change what runs,
+    and a box with a digest pin never builds its own image.
 
   The channel is a dashboard-managed setting, so set it there; the dashboard
   operator can change it. The weekly refresh (`scripts/weekly-deep-refresh.sh`)

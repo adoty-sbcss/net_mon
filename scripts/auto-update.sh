@@ -459,6 +459,9 @@ if ! fetch_err="$(git fetch --quiet origin main 2>&1)"; then
     fi
     exit 1
 fi
+# REL-9: tell the dashboard where main is (reported at check-in as mainTip), so it
+# can choose the canary's next release without asking GitHub itself.
+state_write "$MAIN_TIP_FILE" "$(git rev-parse origin/main 2>/dev/null || true)" || true
 
 LOCAL=$(git rev-parse HEAD)
 
@@ -667,7 +670,7 @@ IMAGE_SOURCE="ci"
 log "fetching CI image $(collector_image_ref "${IMAGE_TAG:0:12}")…"
 if ci_image_fetch "$IMAGE_TAG"; then
     log "  CI image present for ${IMAGE_TAG:0:8}"
-elif local_build_allowed; then
+elif local_build_allowed "$IMAGE_TAG"; then
     IMAGE_SOURCE="local-build"
     log "  no CI image (${IMAGE_FAIL_KIND}); NETMON_ALLOW_LOCAL_BUILD is set, so this box builds ${IMAGE_TAG:0:8} itself after the checkout moves"
 elif [[ "$IMAGE_FAIL_KIND" == "missing" ]]; then

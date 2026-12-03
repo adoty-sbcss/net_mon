@@ -67,7 +67,13 @@ def test_ci_publishes_immutable_image_only_after_main_ci_passes() -> None:
     assert "workflow_run:" in BUILD_WORKFLOW
     assert "workflows: [CI]" in BUILD_WORKFLOW
     assert "workflow_run.conclusion == 'success'" in BUILD_WORKFLOW
-    assert "github.event.workflow_run.head_sha || github.sha" in BUILD_WORKFLOW
+    # REL-9: only the CI-passed workflow_run publishes; no manual dispatch, and a
+    # commit already published is never rebuilt (releases are pinned by digest).
+    assert "COMMIT_SHA: ${{ github.event.workflow_run.head_sha }}" in BUILD_WORKFLOW
+    assert "\n  workflow_dispatch" not in BUILD_WORKFLOW
+    assert "imagetools inspect \"$IMAGE:$COMMIT_SHA\"" in BUILD_WORKFLOW
+    assert "if: steps.exists.outputs.published != 'true'" in BUILD_WORKFLOW
+    assert "org.opencontainers.image.revision=${{ env.COMMIT_SHA }}" in BUILD_WORKFLOW
     assert "${{ env.IMAGE }}:${{ env.COMMIT_SHA }}" in BUILD_WORKFLOW
 
 

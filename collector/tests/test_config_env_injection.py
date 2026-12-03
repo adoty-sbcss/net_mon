@@ -290,6 +290,7 @@ def test_every_pushed_string_in_apply_config_is_validated() -> None:
         "bundle_transport",
         "snmp_topology_scope",
         "update_channel",
+        "update_image_digest",  # REL-9: kept only as <sha>@sha256:<hex>, else cleared
         "wifi_join_auth",
         "trunk_vlans",
         "wifi_join_quiet",

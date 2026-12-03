@@ -77,7 +77,7 @@ lifecycle_quick_rebuild() {
     printf '%s==>%s fetching collector image :%s...\n' "$C_INFO" "$C_OFF" "${tag:0:12}"
     # The image comes first: nothing is stopped until there is one to start.
     if ! ci_image_fetch "$tag"; then
-        if local_build_allowed; then
+        if local_build_allowed "$tag"; then
             NETMON_IMAGE_TAG="$tag" _dc build --pull collector || return 1
         else
             printf 'No CI image for %s (%s) and this box may not build its own.\n' "${tag:0:12}" "$IMAGE_FAIL_KIND"
