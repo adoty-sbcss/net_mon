@@ -8,6 +8,7 @@ from typing import Any
 
 import structlog
 
+from . import liveness
 from .config import get_settings
 from .db import (
     DbConnection,
@@ -454,6 +455,8 @@ def _run_scan_locked(*, interface: str, trigger_reason: str, force: bool,
         audit("scan_completed", scan_id=scan_id, duration_sec=duration,
               error=error or "none", section_errors=section_errors)
 
+    if error is None and not light:
+        liveness.record_scan_ok()
     return scan_id if error is None else None
 
 

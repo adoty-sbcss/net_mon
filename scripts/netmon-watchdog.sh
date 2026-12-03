@@ -33,6 +33,16 @@ UPLOAD_STALL_HOURS="${NETMON_UPLOAD_STALL_HOURS:-6}"
 DB_STALL_MINUTES="${NETMON_DB_STALL_MINUTES:-5}"
 
 BUNDLES_DIR="/var/lib/netmon/bundles"
+# REL-11: the last-success time one upload-stall restart was already spent on.
+STALL_MARKER="${NETMON_STATE_DIR:-/var/lib/netmon}/watchdog-stall-restart"
+
+# REL-11: an update, weekly refresh or rollback holds the update lock while it
+# recreates the stack and runs its own health check; a restart from here in that
+# window fails that check and rolls a good release back. Skip the restarts then.
+update_busy() {
+    [[ -f "$REPO_DIR/lib/update-common.sh" ]] || return 1
+    ( . "$REPO_DIR/lib/update-common.sh"; ! update_lock_free )
+}
 LOG_DIR="/var/log/netmon"
 
 LOG_TAG="netmon-watchdog"
@@ -189,12 +199,17 @@ check_upload_stall() {
     if ! "${DC[@]}" ps --status running 2>/dev/null | grep -q netmon-postgres; then
         return 0
     fi
-    # Has there been any successful upload in the last UPLOAD_STALL_HOURS?
-    local hours_since
+    # Has there been any successful upload in the last UPLOAD_STALL_HOURS? The last
+    # success itself (epoch, or "never") identifies the stall: one restart per stall.
+    local hours_since last_ok
     hours_since="$("${DC[@]}" exec -T postgres psql -U netmon -d netmon -t -A -c \
         "SELECT COALESCE(EXTRACT(EPOCH FROM (NOW() - MAX(uploaded_at))) / 3600, 9999)::int FROM bundle_uploads WHERE uploaded_at IS NOT NULL;" \
         2>/dev/null | tr -d ' ')"
     [[ -z "$hours_since" ]] && return 0
+    last_ok="$("${DC[@]}" exec -T postgres psql -U netmon -d netmon -t -A -c \
+        "SELECT COALESCE(EXTRACT(EPOCH FROM MAX(uploaded_at))::bigint::text, 'never') FROM bundle_uploads WHERE uploaded_at IS NOT NULL;" \
+        2>/dev/null | tr -d ' ')"
+    [[ -z "$last_ok" ]] && last_ok="unknown"
     if (( hours_since < UPLOAD_STALL_HOURS )); then
         return 0
     fi
@@ -207,18 +222,47 @@ check_upload_stall() {
         return 0
     fi
     log "UPLOAD STALL: ${hours_since}h since last success, ${pending} bundle(s) pending"
-    log "  restarting collector to retry"
+    # REL-11: at most ONE restart per stall (a long outage used to restart the
+    # collector every 15 minutes, killing whatever it was doing each time).
+    if [[ "$(cat "$STALL_MARKER" 2>/dev/null)" == "$last_ok" ]]; then
+        log "  already restarted the collector once for this stall (last success ${last_ok}); not again"
+        return 0
+    fi
+    if update_busy; then
+        log "  an update or rollback is running; not restarting now"
+        return 0
+    fi
+    log "  restarting collector to retry (once for this stall)"
     "${DC[@]}" restart collector >/dev/null 2>&1 || true
+    { printf '%s\n' "$last_ok" > "${STALL_MARKER}.tmp" && mv -f "${STALL_MARKER}.tmp" "$STALL_MARKER"; } 2>/dev/null \
+        || log "  WARN: could not record the stall restart (disk full?)"
     ACTIONS=$((ACTIONS + 1))
 }
 
 # ----- 4. DB-stall check --------------------------------------------------
 
+# REL-11: honours NETMON_DB_STALL_MINUTES (declared, never read before): postgres is
+# restarted only after it has failed pg_isready continuously for that long, re-polled
+# within this pass (no state file: this is the last check, and a full disk is exactly
+# when postgres dies). A postgres stopped on purpose is started again by the same rule.
 check_db_stall() {
-    if "${DC[@]}" exec -T postgres pg_isready -U netmon -d netmon >/dev/null 2>&1; then
+    db_ready() { "${DC[@]}" exec -T postgres pg_isready -U netmon -d netmon >/dev/null 2>&1; }
+    db_ready && return 0
+    local waited=0 limit=$(( DB_STALL_MINUTES * 60 ))
+    log "DB not ready; re-checking for up to ${DB_STALL_MINUTES} min before restarting it"
+    while (( waited < limit )); do
+        sleep "${NETMON_DB_STALL_POLL_SEC:-15}"
+        waited=$(( waited + ${NETMON_DB_STALL_POLL_SEC:-15} ))
+        if db_ready; then
+            log "  postgres recovered after ${waited}s; no restart"
+            return 0
+        fi
+    done
+    if update_busy; then
+        log "DB STALL: postgres down ${DB_STALL_MINUTES} min, but an update or rollback is running; not restarting now"
         return 0
     fi
-    log "DB STALL: postgres not responding to pg_isready — restarting"
+    log "DB STALL: postgres not responding to pg_isready for ${DB_STALL_MINUTES} min — restarting"
     "${DC[@]}" restart postgres >/dev/null 2>&1 || true
     ACTIONS=$((ACTIONS + 1))
 }

@@ -5,6 +5,7 @@ import sys
 import click
 import structlog
 
+from . import liveness
 from . import __version__
 from . import migrations as migrations_mod
 from . import selftest as selftest_mod
@@ -41,7 +42,17 @@ def cmd_run() -> None:
              poll_interval=settings.poll_interval,
              bundle_transport=settings.bundle_transport,
              device=uploader_mod.device_name())
-    wait_for_db()
+    # REL-11: wait for the database for as long as it takes, instead of exiting
+    # after 60 s into a restart loop. A collector that stays up keeps the box's
+    # check-in and console working (they run inside it) and reports the database
+    # down; one that crash-loops every minute kills check-ins mid-flight.
+    while True:
+        try:
+            wait_for_db()
+            break
+        except RuntimeError as exc:
+            log.error("database not reachable; still waiting", error=str(exc))
+            liveness.record_tick(f"waiting for the database: {exc}")
     # Apply any pending schema migrations BEFORE we start collecting. If a
     # migration fails, refuse to start — better than running with a half-
     # applied schema and corrupting data.
