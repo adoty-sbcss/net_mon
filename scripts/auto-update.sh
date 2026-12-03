@@ -459,6 +459,9 @@ if ! fetch_err="$(git fetch --quiet origin main 2>&1)"; then
     fi
     exit 1
 fi
+# REL-9: tell the dashboard where main is (reported at check-in as mainTip), so it
+# can choose the canary's next release without asking GitHub itself.
+state_write "$MAIN_TIP_FILE" "$(git rev-parse origin/main 2>/dev/null || true)" || true
 
 LOCAL=$(git rev-parse HEAD)
 
@@ -667,7 +670,7 @@ IMAGE_SOURCE="ci"
 log "fetching CI image $(collector_image_ref "${IMAGE_TAG:0:12}")…"
 if ci_image_fetch "$IMAGE_TAG"; then
     log "  CI image present for ${IMAGE_TAG:0:8}"
-elif local_build_allowed; then
+elif local_build_allowed "$IMAGE_TAG"; then
     IMAGE_SOURCE="local-build"
     log "  no CI image (${IMAGE_FAIL_KIND}); NETMON_ALLOW_LOCAL_BUILD is set, so this box builds ${IMAGE_TAG:0:8} itself after the checkout moves"
 elif [[ "$IMAGE_FAIL_KIND" == "missing" ]]; then
@@ -729,6 +732,13 @@ elif [[ "$TARGET_CHANGED" -eq 1 ]]; then
         GATE_WHY="the dashboard was unreachable before the update too"
         log "pre-update: ${LOCAL:0:8} cannot check in either (dashboard or network down?); tonight the post-update check is the health check alone"
     fi
+fi
+
+# 3a'''. The baseline check-in can apply new config, including a digest pin (REL-9),
+# after the gate above chose to build locally. A digest pin turns local builds off,
+# so ask again now, before the snapshot and the checkout move.
+if [[ "$IMAGE_SOURCE" == "local-build" ]] && ! local_build_allowed "$IMAGE_TAG"; then
+    refuse "a digest-pinned release arrived with this run's check-in, so ${REMOTE:0:8} is not built here; the next run fetches the pinned image"
 fi
 
 # 3b. pg_dump. Skip silently if the script isn't present (very old clones).
@@ -868,7 +878,7 @@ healthy() { timeout 300 docker compose exec -T collector python -m collector hea
 if ! healthy; then
     roll_back "post-update healthcheck failed" yes
 fi
-record_image_source
+record_image_source "$NEW_HEAD"
 IMAGE_SOURCE="$(state_read "$IMAGE_SOURCE_FILE")"; IMAGE_SOURCE="${IMAGE_SOURCE%% *}"
 VERIFIED_BY="healthcheck and check-in"
 if [[ "$CHECKIN_GATE" -eq 0 ]]; then

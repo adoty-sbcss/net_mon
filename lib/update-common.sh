@@ -31,6 +31,9 @@ LKG_FILE="$NETMON_STATE_DIR/last-known-good-sha"
 CURRENT_SHA_STATE="$NETMON_STATE_DIR/current-sha"
 FAILED_SHAS_FILE="$NETMON_STATE_DIR/failed-shas"
 IMAGE_SOURCE_FILE="$NETMON_STATE_DIR/image-source"
+# REL-9: main's tip as of the last fetch, reported at check-in so the dashboard
+# can choose the canary's next release without asking GitHub itself.
+MAIN_TIP_FILE="$NETMON_STATE_DIR/main-tip"
 FAILED_SHAS_KEEP=50
 # A commit is refused after this many failed post-update checks on this box within
 # FAILED_SHA_DAYS. Two, not one: a single blip (a dashboard deploy restarting at
@@ -106,7 +109,14 @@ netmon_env_value() {
 
 # True only when this box is explicitly allowed to build the collector itself.
 # The environment wins (a first install has no env file yet), then the env file.
+#
+# local_build_allowed: never while the box is pinned to a release by digest
+# (REL-9). A digest pin names the exact bytes the fleet must run; a box that cannot
+# fetch them waits, rather than building something else. Not keyed on the commit
+# being built: a checkout and an image tag can disagree mid-update (Codex review),
+# so ANY digest pin turns local builds off. (The optional argument is ignored.)
 local_build_allowed() {
+    digest_pin_set && return 1
     local v="${NETMON_ALLOW_LOCAL_BUILD:-}"
     [[ -n "$v" ]] || v="$(netmon_env_value NETMON_ALLOW_LOCAL_BUILD)"
     case "${v,,}" in 1|true|yes|on) return 0 ;; esac
@@ -157,15 +167,78 @@ image_is_from_registry() {
     [[ "$n" =~ ^[0-9]+$ ]] && (( n > 0 ))
 }
 
+# REL-9: the image digest pinned for a commit. The dashboard reads the digest of
+# CI's :<sha> image from the registry when it pins a release and pushes
+# "<sha>@sha256:<hex>" (update_image_digest -> NETMON_UPDATE_IMAGE_DIGEST). It is
+# bound to that one commit: a rollback, a recovery or a rebuild of any OTHER commit
+# never sees it, and a digest left behind by an older pin is ignored. Prints the
+# digest (sha256:<hex>) and returns 0 only when the env pins one for <sha>.
+pinned_digest_for() {
+    local want="$1" v
+    v="${NETMON_UPDATE_IMAGE_DIGEST:-}"
+    [[ -n "$v" ]] || v="$(netmon_env_value NETMON_UPDATE_IMAGE_DIGEST)"
+    [[ "$v" =~ ^([0-9a-f]{40})@(sha256:[0-9a-f]{64})$ ]] || return 1
+    [[ "${BASH_REMATCH[1]}" == "$want" ]] || return 1
+    printf '%s' "${BASH_REMATCH[2]}"
+}
+
+# Is the box pinned to a release by digest at all (a well-formed value)?
+digest_pin_set() {
+    local v="${NETMON_UPDATE_IMAGE_DIGEST:-}"
+    [[ -n "$v" ]] || v="$(netmon_env_value NETMON_UPDATE_IMAGE_DIGEST)"
+    [[ "$v" =~ ^[0-9a-f]{40}@sha256:[0-9a-f]{64}$ ]]
+}
+
+# Does the local image <ref> carry the registry digest <digest> among its
+# RepoDigests? (A box that also pulled the :stable alias holds a second digest for
+# the same image, so this tests every entry, not the first.)
+image_has_digest() {
+    local d
+    for d in $(_docker image inspect --format '{{range .RepoDigests}}{{.}} {{end}}' "$1" 2>/dev/null); do
+        [[ "$d" == *"@${2}" ]] && return 0
+    done
+    return 1
+}
+
+# The digest-pinned half of ci_image_fetch: pull exactly <digest> and give it the
+# commit's tag, which is what compose runs. Offline, an image already here with that
+# digest is used. Never the tag alone: a re-published :<sha> is not what was pinned.
+ci_image_fetch_digest() {
+    local sha="$1" digest="$2" ref byd out
+    ref="$(collector_image_ref "$sha")"
+    byd="${NETMON_COLLECTOR_IMAGE}@${digest}"
+    image_has_digest "$ref" "$digest" && return 0
+    if DOCKER_TIMEOUT=600 _docker pull --quiet "$byd" >/dev/null 2>&1 \
+            || _docker image inspect --format '{{.Id}}' "$byd" >/dev/null 2>&1; then
+        if _docker tag "$byd" "$ref" >/dev/null 2>&1; then
+            return 0
+        fi
+        IMAGE_FAIL_KIND="unreachable"     # the bytes are here; tagging them failed
+        return 1
+    fi
+    if out="$(DOCKER_TIMEOUT=120 _docker manifest inspect "$byd" 2>&1)"; then
+        IMAGE_FAIL_KIND="unreachable"
+    elif printf '%s' "$out" | grep -qiE 'no such manifest|manifest unknown'; then
+        IMAGE_FAIL_KIND="missing"
+    else
+        IMAGE_FAIL_KIND="unreachable"
+    fi
+    return 1
+}
+
 # ci_image_fetch <sha>: make the CI image for <sha> available locally.
 #   0  pulled now, or already here from an earlier pull (registry digest present)
 #   1  not available; IMAGE_FAIL_KIND says why: "missing" (CI has not published
 #      that commit: still running, failed, or not a main commit) or "unreachable"
 #      (the registry could not be asked)
 ci_image_fetch() {
-    local sha="$1" ref out
+    local sha="$1" ref out digest
     ref="$(collector_image_ref "$sha")"
     IMAGE_FAIL_KIND=""
+    if digest="$(pinned_digest_for "$sha")"; then
+        ci_image_fetch_digest "$sha" "$digest"
+        return
+    fi
     if DOCKER_TIMEOUT=600 _docker pull --quiet "$ref" >/dev/null 2>&1; then
         return 0
     fi
@@ -188,14 +261,25 @@ ci_image_fetch() {
 # from the registry, "local-build" when it was built here (no registry digest).
 # Read from the container, not from the path a script took: the old weekly
 # refresh rebuilt under the CI tag on every box, so the path lies on day one.
+# running_image_source [sha]: <sha> is the commit the container now runs (the
+# update's target), which may not be current-sha yet; defaults to current-sha.
 running_image_source() {
     local img digest
     img="$(_docker inspect --format '{{.Image}}' netmon-collector 2>/dev/null || true)"
     [[ -n "$img" ]] || { printf 'unknown'; return 0; }
-    digest="$(_docker image inspect --format '{{range .RepoDigests}}{{.}} {{end}}' "$img" 2>/dev/null | awk '{print $1}')"
+    # A box that also pulled the :stable alias holds two digests for one image;
+    # report the pinned one when it is among them, else the first.
+    local all pin cur
+    all="$(_docker image inspect --format '{{range .RepoDigests}}{{.}} {{end}}' "$img" 2>/dev/null || true)"
+    cur="${1:-}"
+    [[ -n "$cur" ]] || cur="$(state_read "$CURRENT_SHA_STATE" 2>/dev/null || true)"
+    digest="$(printf '%s' "$all" | awk '{print $1}')"
+    if [[ -n "$cur" ]] && pin="$(pinned_digest_for "$cur")" && [[ " $all" == *"@${pin} "* ]]; then
+        digest="x@${pin}"
+    fi
     if [[ -n "$digest" ]]; then printf 'ci %s' "${digest##*@}"; else printf 'local-build'; fi
 }
-record_image_source() { state_write "$IMAGE_SOURCE_FILE" "$(running_image_source)" || true; }
+record_image_source() { state_write "$IMAGE_SOURCE_FILE" "$(running_image_source "${1:-}")" || true; }
 
 # --- commits that failed here ----------------------------------------------
 

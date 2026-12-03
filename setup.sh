@@ -113,7 +113,7 @@ FIRST_TAG="$(image_tag_from_env .)"
 FIRST_TAG="${FIRST_TAG:-stable}"
 if ci_image_fetch "$FIRST_TAG"; then
     log "pulled the CI collector image :${FIRST_TAG:0:12}"
-elif local_build_allowed; then
+elif local_build_allowed "$FIRST_TAG"; then
     log "No CI image (${IMAGE_FAIL_KIND}); NETMON_ALLOW_LOCAL_BUILD is set, building locally (a few minutes)..."
     dc build
 else

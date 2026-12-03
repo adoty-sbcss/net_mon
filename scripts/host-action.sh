@@ -229,7 +229,7 @@ run_action() {
             log "ACTION rebuild: fetch collector image :${tag:0:12} + recreate (keeps DB/config/logs)"
             if ci_image_fetch "$tag"; then
                 log "  CI image present"
-            elif local_build_allowed; then
+            elif local_build_allowed "$tag"; then
                 log "  no CI image (${IMAGE_FAIL_KIND}); NETMON_ALLOW_LOCAL_BUILD is set, building"
                 if ! NETMON_IMAGE_TAG="$tag" "${DC[@]}" build --pull collector 2>&1 | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done; then
                     log "  rebuild: image build failed; NOT recreating"
@@ -241,7 +241,7 @@ run_action() {
             fi
             NETMON_IMAGE_TAG="$tag" "${DC[@]}" up -d --no-build --force-recreate --remove-orphans 2>&1 | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done
             local up_rc="${PIPESTATUS[0]}"
-            record_image_source
+            record_image_source "$tag"
             if [ "$up_rc" -ne 0 ]; then
                 log "  rebuild: recreate failed (rc=$up_rc)"
                 return 1

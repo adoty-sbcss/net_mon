@@ -168,7 +168,7 @@ log "fetching the collector image for :${TARGET_SHA:0:8}..."
 ROLLBACK_IMAGE_SOURCE="ci"
 if ci_image_fetch "$TARGET_SHA"; then
     log "  CI image present"
-elif local_build_allowed; then
+elif local_build_allowed "$TARGET_SHA"; then
     ROLLBACK_IMAGE_SOURCE="local-build"
     log "  no CI image (${IMAGE_FAIL_KIND}); NETMON_ALLOW_LOCAL_BUILD is set, so it is built after the checkout moves"
 else
@@ -277,7 +277,7 @@ fi
 
 log "starting all containers..."
 "${DC[@]}" up -d --no-build >/dev/null
-record_image_source
+record_image_source "$TARGET_SHA"
 
 # The rolled-back release must be HEALTHY, not merely start: the blocking
 # readiness command, retried while the collector settles (up to ~5 minutes).

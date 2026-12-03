@@ -398,7 +398,7 @@ _CONFIG_INT_BOUNDS: dict[str, tuple[int, int]] = {
 
 # Every dashboard-pushed key whose value _apply_config copies into netmon.env
 # VERBATIM (`str(data.get(...))`). Keys normalized to a fixed set (update_channel,
-# bundle_transport, snmp_topology_scope, wifi_join_auth, speedtest_providers),
+# update_image_digest, bundle_transport, snmp_topology_scope, wifi_join_auth, speedtest_providers),
 # stripped to a character class (trunk_vlans, wifi_join_quiet), coerced to a bool,
 # or bounded as an int are already safe by construction and are NOT listed here.
 # Keep this in sync with _apply_config: a new pushed string belongs in this tuple.
@@ -433,6 +433,9 @@ _CONFIG_STR_KEYS: tuple[str, ...] = (
 # that stays true if an argv is ever reordered. Whitespace is rejected too (it
 # would split one operand into several). Not the full host grammar — these
 # legitimately hold hostnames, IPs, interface names, and git refs alike.
+# REL-9: a pinned release, "<commit>@<image digest>" (see _apply_config).
+_RELEASE_DIGEST_RE = re.compile(r"[0-9a-f]{40}@sha256:[0-9a-f]{64}")
+
 _CONFIG_HOST_KEYS = frozenset(
     {"iperf_server", "trunk_parent", "wifi_join_iface", "update_ref"}
 )
@@ -621,6 +624,12 @@ def _apply_config(data: dict) -> None:
         mapping["NETMON_UPDATE_CHANNEL"] = ch if ch in ("stable", "canary", "hold") else "stable"
     if "update_ref" in data:
         mapping["NETMON_UPDATE_REF"] = str(data.get("update_ref") or "")
+    # REL-9: the pinned release's image digest, "<40-hex sha>@sha256:<64 hex>". The
+    # host scripts use it only for that exact commit (lib/update-common.sh
+    # pinned_digest_for); anything not in that exact shape is cleared, never kept.
+    if "update_image_digest" in data:
+        dg = str(data.get("update_image_digest") or "").strip().lower()
+        mapping["NETMON_UPDATE_IMAGE_DIGEST"] = dg if _RELEASE_DIGEST_RE.fullmatch(dg) else ""
     # Bundle delivery transport: "blob" ships bundles (HTTPS/SAS); any other
     # value ("sftp") keeps the box in the pre-install staging state (uploads OFF).
     if "bundle_transport" in data:
@@ -2536,6 +2545,17 @@ def _current_sha() -> str | None:
         return None
 
 
+def _main_tip() -> str | None:
+    """REL-9: main's tip as of the box's last git fetch (scripts/auto-update.sh
+    writes it), so the dashboard can choose the canary's next release without
+    asking GitHub. A full commit hash or None."""
+    try:
+        sha = Path("/var/lib/netmon/main-tip").read_text().strip()
+        return sha if re.fullmatch(r"[0-9a-f]{40}", sha) else None
+    except Exception:
+        return None
+
+
 def _last_update() -> dict | None:
     """The outcome of the box's last auto-update run, written by auto-update.sh to
     a bind-mounted file (status/reason/from/to/channel/at). Reported at check-in so
@@ -2773,6 +2793,7 @@ def run_checkin() -> int:
             # visible on the dashboard instead of fire-and-forget).
             "lastUpdate": _last_update(),
             "imageSource": _image_source(),
+            "mainTip": _main_tip(),
             # Outcome of the last host-level action (apply-vlan / restart / …) so a
             # failed VLAN apply is visible on the dashboard, not just the box journal.
             "lastHostAction": _last_host_action(),
