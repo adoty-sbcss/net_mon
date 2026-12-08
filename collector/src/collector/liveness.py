@@ -38,7 +38,7 @@ def _read() -> dict:
 
 def _write(data: dict) -> None:
     p = _path()
-    tmp = p.with_name(p.name + ".tmp")
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")   # the poller and a run-scan may both write
     try:
         tmp.write_text(json.dumps(data))
         os.replace(tmp, p)
@@ -58,6 +58,14 @@ def record_scan_ok() -> None:
     """A full scan completed without error."""
     data = _read()
     data["okScanAt"] = time.time()
+    data["scanError"] = None
+    _write(data)
+
+
+def record_scan_failed(error: str) -> None:
+    """A full scan ended with an error: the cause of an old last successful scan."""
+    data = _read()
+    data["scanError"] = str(error)[:200]
     _write(data)
 
 
@@ -72,8 +80,10 @@ def report(now: float | None = None) -> dict:
         return max(0, int(t - v)) if isinstance(v, (int, float)) else None
 
     err = data.get("tickError")
+    serr = data.get("scanError")
     return {
         "lastTickAgeSec": age("tickAt"),
         "lastTickError": err if isinstance(err, str) and err else None,
         "lastOkScanAgeSec": age("okScanAt"),
+        "lastScanError": serr if isinstance(serr, str) and serr else None,
     }

@@ -24,7 +24,7 @@
 
 set -uo pipefail   # NOT -e: a check failure must not skip the others
 
-REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 cd "$REPO_DIR"
 
 RETENTION_DAYS="${NETMON_RETENTION_DAYS:-7}"
@@ -38,10 +38,20 @@ STALL_MARKER="${NETMON_STATE_DIR:-/var/lib/netmon}/watchdog-stall-restart"
 
 # REL-11: an update, weekly refresh or rollback holds the update lock while it
 # recreates the stack and runs its own health check; a restart from here in that
-# window fails that check and rolls a good release back. Skip the restarts then.
-update_busy() {
-    [[ -f "$REPO_DIR/lib/update-common.sh" ]] || return 1
-    ( . "$REPO_DIR/lib/update-common.sh"; ! update_lock_free )
+# window fails that check and rolls a good release back. So a restart HOLDS the
+# update lock (taken without waiting) for as long as it runs, as the image prune
+# above does: 0 restarted, 1 restart failed, 3 an update is running (skipped).
+restart_service() {
+    local svc="$1"
+    if [[ ! -f "$REPO_DIR/lib/update-common.sh" ]]; then
+        "${DC[@]}" restart "$svc" >/dev/null 2>&1
+        return
+    fi
+    (
+        . "$REPO_DIR/lib/update-common.sh"
+        update_lock_take 0 || exit 3
+        "${DC[@]}" restart "$svc" >/dev/null 2>&1
+    )
 }
 LOG_DIR="/var/log/netmon"
 
@@ -224,18 +234,26 @@ check_upload_stall() {
     log "UPLOAD STALL: ${hours_since}h since last success, ${pending} bundle(s) pending"
     # REL-11: at most ONE restart per stall (a long outage used to restart the
     # collector every 15 minutes, killing whatever it was doing each time).
-    if [[ "$(cat "$STALL_MARKER" 2>/dev/null)" == "$last_ok" ]]; then
+    if [[ "$last_ok" != "unknown" && "$(cat "$STALL_MARKER" 2>/dev/null)" == "$last_ok" ]]; then
         log "  already restarted the collector once for this stall (last success ${last_ok}); not again"
         return 0
     fi
-    if update_busy; then
+    log "  restarting collector to retry (once for this stall)"
+    local rc=0
+    restart_service collector || rc=$?
+    if (( rc == 3 )); then
         log "  an update or rollback is running; not restarting now"
         return 0
+    elif (( rc != 0 )); then
+        log "  WARN: the restart failed; trying again next pass"
+        return 0
     fi
-    log "  restarting collector to retry (once for this stall)"
-    "${DC[@]}" restart collector >/dev/null 2>&1 || true
-    { printf '%s\n' "$last_ok" > "${STALL_MARKER}.tmp" && mv -f "${STALL_MARKER}.tmp" "$STALL_MARKER"; } 2>/dev/null \
-        || log "  WARN: could not record the stall restart (disk full?)"
+    # Recorded only after a restart that worked, and only for a known last success,
+    # so a failed restart or an unreadable database is retried next pass.
+    if [[ "$last_ok" != "unknown" ]]; then
+        { printf '%s\n' "$last_ok" > "${STALL_MARKER}.tmp" && mv -f "${STALL_MARKER}.tmp" "$STALL_MARKER"; } 2>/dev/null \
+            || log "  WARN: could not record the stall restart (disk full?)"
+    fi
     ACTIONS=$((ACTIONS + 1))
 }
 
@@ -246,28 +264,37 @@ check_upload_stall() {
 # within this pass (no state file: this is the last check, and a full disk is exactly
 # when postgres dies). A postgres stopped on purpose is started again by the same rule.
 check_db_stall() {
-    db_ready() { "${DC[@]}" exec -T postgres pg_isready -U netmon -d netmon >/dev/null 2>&1; }
+    # Each probe is bounded (a hung dockerd must not hang the pass), and so is the
+    # whole wait, by the clock rather than by counting sleeps.
+    db_ready() { timeout 15 "${DC[@]}" exec -T postgres pg_isready -U netmon -d netmon >/dev/null 2>&1; }
     db_ready && return 0
-    local waited=0 limit=$(( DB_STALL_MINUTES * 60 ))
+    local poll="${NETMON_DB_STALL_POLL_SEC:-15}" limit=$(( DB_STALL_MINUTES * 60 )) start=$SECONDS
+    [[ "$poll" =~ ^[0-9]+$ ]] && (( poll >= 1 )) || poll=15
     log "DB not ready; re-checking for up to ${DB_STALL_MINUTES} min before restarting it"
-    while (( waited < limit )); do
-        sleep "${NETMON_DB_STALL_POLL_SEC:-15}"
-        waited=$(( waited + ${NETMON_DB_STALL_POLL_SEC:-15} ))
+    while (( SECONDS - start < limit )); do
+        sleep "$poll"
         if db_ready; then
-            log "  postgres recovered after ${waited}s; no restart"
+            log "  postgres recovered after $(( SECONDS - start ))s; no restart"
             return 0
         fi
     done
-    if update_busy; then
-        log "DB STALL: postgres down ${DB_STALL_MINUTES} min, but an update or rollback is running; not restarting now"
+    log "DB STALL: postgres not responding to pg_isready for ${DB_STALL_MINUTES} min — restarting"
+    local rc=0
+    restart_service postgres || rc=$?
+    if (( rc == 3 )); then
+        log "  an update or rollback is running; not restarting now"
         return 0
     fi
-    log "DB STALL: postgres not responding to pg_isready for ${DB_STALL_MINUTES} min — restarting"
-    "${DC[@]}" restart postgres >/dev/null 2>&1 || true
+    (( rc == 0 )) || log "  WARN: the postgres restart failed"
     ACTIONS=$((ACTIONS + 1))
 }
 
 # ----- run all checks -----------------------------------------------------
+
+# Tests source this file for its functions only (collector/tests/test_watchdog.py).
+if [[ -n "${NETMON_WATCHDOG_FUNCTIONS_ONLY:-}" ]]; then
+    return 0 2>/dev/null || exit 0
+fi
 
 prune_old_uploaded
 prune_old_logs

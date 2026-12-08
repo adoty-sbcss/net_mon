@@ -139,7 +139,12 @@ ONESHOT_NAME="netmon-checkin-oneshot"   # must not contain "netmon-collector" (t
 if "${DC[@]}" ps --status running 2>/dev/null | grep -q netmon-collector; then
     CHECKIN_CMD=("${DC[@]}" exec -T collector python -m collector checkin)
 else
-    img="$("${DC[@]}" config --images collector 2>/dev/null | head -1)"
+    # The exact image compose runs for the collector (docker-compose.yml:
+    # ghcr.io/…/netmon-collector:${NETMON_IMAGE_TAG:-stable}), never `config --images`,
+    # which also lists postgres in no fixed order (review). With the image present
+    # locally, `compose run` has nothing to pull and nothing to build.
+    img="$( . "$REPO_DIR/lib/update-common.sh" 2>/dev/null || exit 0
+            t="$(image_tag_from_env "$REPO_DIR")"; collector_image_ref "${t:-stable}" )"
     image_present() {
         [ -n "$img" ] || return 1
         docker image inspect "$img" >/dev/null 2>&1 || sudo -n docker image inspect "$img" >/dev/null 2>&1
@@ -153,14 +158,19 @@ else
     CHECKIN_CMD=("${DC[@]}" run --rm -T --no-deps --name "$ONESHOT_NAME" -e NETMON_CHECKIN_ONESHOT=1 collector checkin)
 fi
 
-# Recreate the collector so it loads the new env. Postgres first (depends_on), and
-# when that fails (a broken database), the collector alone: it waits for its
-# database itself (REL-11), so the box keeps checking in and reports the database
-# down instead of losing its collector to a failed start.
+# Recreate the collector so it loads the new env: the collector ALONE (--no-deps).
+# Postgres shares netmon.env, so a dependency-inclusive `up` would also recreate it
+# on every config push now that the push writes NETMON_CONFIG_VERSION (review);
+# postgres picks up its own settings at the next full `up` (an update). The
+# collector waits for its database itself (REL-11), so a broken database no longer
+# costs it its start; a postgres that is merely stopped is started, never recreated.
 recreate_collector() {
-    "${DC[@]}" up -d --no-build --force-recreate collector >/dev/null 2>&1 && return 0
-    log "recreate with postgres failed; recreating the collector alone"
-    "${DC[@]}" up -d --no-build --force-recreate --no-deps collector >/dev/null 2>&1
+    "${DC[@]}" up -d --no-build --force-recreate --no-deps collector >/dev/null 2>&1 || return 1
+    if ! "${DC[@]}" ps --status running 2>/dev/null | grep -q netmon-postgres; then
+        log "postgres is not running; starting it"
+        "${DC[@]}" start postgres >/dev/null 2>&1 || log "WARN: could not start postgres"
+    fi
+    return 0
 }
 
 # Date whatever is already queued BEFORE this check-in can append, so a request

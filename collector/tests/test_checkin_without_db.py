@@ -90,7 +90,53 @@ def test_checkin_does_not_wait_for_the_database_and_reports_it(monkeypatch, tmp_
     assert hm["db"] == {"ok": False, "error": "connection refused"}
     assert hm["collector"] == {"running": True}
     assert hm["cpu"] == 1                                   # the existing metrics are kept
-    assert set(hm["scan"]) == {"lastTickAgeSec", "lastTickError", "lastOkScanAgeSec"}
+    assert set(hm["scan"]) == {"lastTickAgeSec", "lastTickError", "lastOkScanAgeSec", "lastScanError"}
+
+
+def test_db_status_ok_and_retry_then_ok(monkeypatch):
+    import psycopg
+
+    monkeypatch.setattr(checkin, "get_settings", lambda: SimpleNamespace(dsn="postgresql://x"))
+
+    class Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def cursor(self):
+            return self
+
+        def execute(self, q):
+            return None
+
+    attempts = iter([psycopg.OperationalError("the database system is starting up"), None])
+
+    def connect(*a, **k):
+        e = next(attempts)
+        if e:
+            raise e
+        return Conn()
+
+    monkeypatch.setattr(psycopg, "connect", connect)
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    assert checkin._db_status() == {"ok": True}           # a restart is not "down"
+
+
+def test_db_status_is_bounded_when_the_backend_stalls(monkeypatch):
+    import threading
+
+    import psycopg
+
+    monkeypatch.setattr(checkin, "get_settings", lambda: SimpleNamespace(dsn="postgresql://x"))
+    release = threading.Event()
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: release.wait(30))
+    t0 = time.monotonic()
+    r = checkin._db_status(deadline_sec=0.5)
+    release.set()
+    assert time.monotonic() - t0 < 3
+    assert r["ok"] is False and r["error"] == "timeout"
 
 
 def test_db_status_classifies_and_never_raises(monkeypatch):
@@ -164,7 +210,7 @@ def test_apply_config_writes_the_version_into_the_env(monkeypatch):
 
 def test_liveness_records_ticks_and_successful_scans_as_ages(monkeypatch, tmp_path):
     monkeypatch.setenv("NETMON_STATE_DIR", str(tmp_path))
-    assert liveness.report() == {"lastTickAgeSec": None, "lastTickError": None, "lastOkScanAgeSec": None}
+    assert liveness.report() == {"lastTickAgeSec": None, "lastTickError": None, "lastOkScanAgeSec": None, "lastScanError": None}
     liveness.record_scan_ok()
     liveness.record_tick("database unreachable")
     data = json.loads((tmp_path / "collector-status.json").read_text())
@@ -173,6 +219,23 @@ def test_liveness_records_ticks_and_successful_scans_as_ages(monkeypatch, tmp_pa
     assert r["lastOkScanAgeSec"] is not None and r["lastOkScanAgeSec"] >= 30
     liveness.record_tick()
     assert liveness.report()["lastTickError"] is None
+
+
+def test_a_failed_scan_is_recorded_with_its_cause(monkeypatch, tmp_path):
+    monkeypatch.setenv("NETMON_STATE_DIR", str(tmp_path))
+    liveness.record_scan_ok()
+    liveness.record_scan_failed("could not connect to server")
+    r = liveness.report()
+    assert r["lastScanError"] == "could not connect to server" and r["lastOkScanAgeSec"] is not None
+    liveness.record_scan_ok()
+    assert liveness.report()["lastScanError"] is None
+
+
+def test_scan_records_full_scans_only():
+    src = (REPO_ROOT / "collector" / "src" / "collector" / "scan.py").read_text(encoding="utf-8")
+    tail = src[src.index("complete_scan_run(scan_id"):]
+    assert "if not light:" in tail
+    assert "liveness.record_scan_ok()" in tail and "liveness.record_scan_failed(error)" in tail
 
 
 def test_liveness_never_raises_on_an_unwritable_state_dir(monkeypatch, tmp_path):
@@ -201,12 +264,20 @@ def test_wrapper_probes_the_collector_after_the_lock_and_falls_back_to_a_one_off
     assert "image_present" in CHECKIN                       # never builds: skips without the image
 
 
-def test_wrapper_recreate_falls_back_to_the_collector_alone():
+def test_wrapper_recreates_the_collector_alone_and_starts_a_stopped_postgres():
     body = CHECKIN[CHECKIN.index("recreate_collector() {"):]
     body = body[: body.index("\n}") + 2]
-    assert "up -d --no-build --force-recreate collector" in body
+    # Never a dependency-inclusive up: postgres shares netmon.env, which every push
+    # now changes (NETMON_CONFIG_VERSION), and must not be recreated for it.
     assert "up -d --no-build --force-recreate --no-deps collector" in body
+    assert body.count("--force-recreate") == 1
+    assert "start postgres" in body
     assert CHECKIN.count("if recreate_collector; then") == 3
+
+
+def test_wrapper_inspects_the_exact_collector_image():
+    assert "\" config --images" not in CHECKIN and "] config --images" not in CHECKIN and "}\" config --images" not in CHECKIN
+    assert 'collector_image_ref "${t:-stable}"' in CHECKIN
 
 
 def test_collector_waits_for_its_database_instead_of_crash_looping():
@@ -221,6 +292,6 @@ def test_entrypoint_starts_lldpd_only_for_the_long_running_collector():
 
 def test_watchdog_restarts_once_per_stall_and_honours_the_db_debounce():
     assert "STALL_MARKER" in WATCHDOG and "already restarted the collector once for this stall" in WATCHDOG
-    assert "update_busy" in WATCHDOG
+    assert "restart_service" in WATCHDOG and "update_lock_take 0 || exit 3" in WATCHDOG
     db = WATCHDOG[WATCHDOG.index("check_db_stall() {"):]
     assert "DB_STALL_MINUTES * 60" in db and "postgres recovered after" in db

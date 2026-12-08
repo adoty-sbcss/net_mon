@@ -245,26 +245,43 @@ def _loaded_config_version(applied_before: int | None) -> int | None:
     return applied_before
 
 
-def _db_status(attempts: int = 3) -> dict:
+def _db_status(attempts: int = 3, deadline_sec: float = 8.0) -> dict:
     """REL-11: can the collector reach its database? A few quick tries, so a
     postgres that is restarting does not read as down. The error is classified and
-    short: the dashboard renders it."""
+    short: the dashboard renders it. The WHOLE probe is bounded by `deadline_sec`:
+    connect_timeout covers only connecting, and a backend that accepts the login
+    and then stalls must not hold up the check-in that reports it (review), so the
+    probe runs in a daemon thread and a stall reads as a timeout."""
+    import threading
     import time
 
     import psycopg
 
     settings = get_settings()
-    last = ""
-    for i in range(attempts):
-        try:
-            with psycopg.connect(settings.dsn, connect_timeout=2) as conn:
-                with conn.cursor() as cur:
-                    cur.execute("SELECT 1")
-            return {"ok": True}
-        except Exception as exc:  # noqa: BLE001
-            last = str(exc)
-            if i + 1 < attempts:
-                time.sleep(1)
+    box: dict = {}
+
+    def probe() -> None:
+        last = ""
+        for i in range(attempts):
+            try:
+                with psycopg.connect(settings.dsn, connect_timeout=2,
+                                     options="-c statement_timeout=2000") as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT 1")
+                box["ok"] = True
+                return
+            except Exception as exc:  # noqa: BLE001
+                last = str(exc)
+                if i + 1 < attempts:
+                    time.sleep(1)
+        box["err"] = last
+
+    t = threading.Thread(target=probe, name="db-status", daemon=True)
+    t.start()
+    t.join(deadline_sec)
+    if box.get("ok"):
+        return {"ok": True}
+    last = box.get("err") if "err" in box else f"no answer within {int(deadline_sec)}s (timeout)"
     low = last.lower()
     kind = (
         "connection refused" if "refused" in low
