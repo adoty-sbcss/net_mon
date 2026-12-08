@@ -171,17 +171,24 @@ def test_a_skipped_check_in_resets_the_count(monkeypatch, state):
 
 DOCKER = r"""#!/usr/bin/env bash
 echo "docker $*" >> "$STUB_DIR/calls"
+# _vrm NAME: the volume list (one name per line) loses NAME.
+_vrm() { [[ -n "$1" ]] || return 0; grep -vxF -- "$1" "$STUB_DIR/volume" > "$STUB_DIR/volume.new"; mv "$STUB_DIR/volume.new" "$STUB_DIR/volume"; }
 [[ "$1" == compose ]] && shift
 case "$1" in
   down) rc="$(cat "$STUB_DIR/down_rc" 2>/dev/null || echo 0)"
-        [[ "$rc" == 0 && "$*" == *" -v"* ]] && rm -f "$STUB_DIR/volume"
+        [[ "$rc" == 0 && "$*" == *" -v"* ]] && _vrm "$(cat "$STUB_DIR/mount" 2>/dev/null)"
         exit "$rc" ;;
+  inspect)
+        [[ -f "$STUB_DIR/mount" ]] || exit 1
+        [[ "$*" == *Mounts* ]] && cat "$STUB_DIR/mount"
+        [[ "$*" == *compose.project* ]] && echo repo
+        exit 0 ;;
   ps)   [[ -f "$STUB_DIR/ps_rc" ]] && exit "$(cat "$STUB_DIR/ps_rc")"
         cat "$STUB_DIR/left" 2>/dev/null; exit 0 ;;
   volume)
     case "$2" in
       ls) cat "$STUB_DIR/volume" 2>/dev/null; exit 0 ;;
-      rm) [[ -f "$STUB_DIR/volume_sticks" ]] || rm -f "$STUB_DIR/volume"; exit 0 ;;
+      rm) [[ -f "$STUB_DIR/volume_sticks" ]] || _vrm "${!#}"; exit 0 ;;
     esac ;;
 esac
 exit 0
@@ -193,6 +200,7 @@ exit 0
 """
 NMCLI = r"""#!/usr/bin/env bash
 echo "nmcli $*" >> "$STUB_DIR/calls"
+[[ "$*" == *general* ]] && { echo running; exit 0; }
 if [[ "$*" == *"con show"* ]]; then
   [[ -f "$STUB_DIR/wifi_gone" ]] || printf 'netmon-wifi-district\n'
   printf 'Home\n'
@@ -224,6 +232,10 @@ def _bash() -> str:
     return found
 
 
+def _volumes(box: dict) -> list[str]:
+    return (box["stub"] / "volume").read_text().split()
+
+
 def _posix(p: Path) -> str:
     """The script only clears an absolute /... state dir; Git bash spells C:\\x as /c/x."""
     s = str(p)
@@ -247,7 +259,10 @@ def box(tmp_path: Path) -> dict:
         f = bin_dir / name
         f.write_text(body, newline="\n")
         f.chmod(f.stat().st_mode | stat.S_IEXEC)
-    (stub / "volume").write_text("netmon_postgres-data\n")
+    # Ours (what netmon-postgres mounts), and another compose project's postgres-data,
+    # which must never be touched.
+    (stub / "volume").write_text("repo_postgres-data\nother_postgres-data\n", newline="\n")
+    (stub / "mount").write_text("repo_postgres-data\n", newline="\n")
     u = root / "scripts" / "install-auto-update.sh"
     u.write_text(UNINSTALL, newline="\n")
     u.chmod(u.stat().st_mode | stat.S_IEXEC)
@@ -321,7 +336,7 @@ def test_the_stop_runs_in_order_and_wipes_everything(box):
               "NETMON_SNMP_CREDENTIAL_OVERRIDES", "NETMON_SFTP_PASSWORD"):
         assert f"{k}=\n" in env, k
     assert "NETMON_DASHBOARD_URL=https://d.example" in env and "NETMON_UPDATE_CHANNEL=stable" in env
-    assert not (box["stub"] / "volume").exists()          # the database volume went with down -v
+    assert _volumes(box) == ["other_postgres-data"]       # ours went with down -v; theirs stays
     assert (st / "applied-config-version").exists()      # not a secret: left alone
     assert (st / "decommissioned").exists()              # only a reinstall clears it
 
@@ -402,8 +417,9 @@ def test_a_failed_down_still_removes_the_database_volume(box):
     p = _wrapper(box)
     assert p.returncode == 0, p.stdout + p.stderr
     calls = _calls(box)
-    assert any(c.startswith("docker volume rm -f netmon_postgres-data") for c in calls), calls
-    assert not (box["stub"] / "volume").exists()
+    assert any(c.startswith("docker volume rm -f repo_postgres-data") for c in calls), calls
+    assert not any("other_postgres-data" in c for c in calls), calls
+    assert _volumes(box) == ["other_postgres-data"]
 
 
 def test_a_database_volume_that_survives_keeps_the_timer(box):
@@ -411,7 +427,7 @@ def test_a_database_volume_that_survives_keeps_the_timer(box):
     (box["stub"] / "volume_sticks").write_text("")
     p = _wrapper(box)
     assert p.returncode == 1, p.stdout + p.stderr
-    assert "database volume is still there" in p.stdout
+    assert "database volume repo_postgres-data is still there" in p.stdout
     assert not any(c.startswith("uninstall") for c in _calls(box))
 
 
@@ -430,7 +446,7 @@ def test_a_leftover_supplicant_config_keeps_the_timer(box, tmp_path):
     (box["stub"] / "wifi_gone").write_text("")       # NetworkManager side is clean
     p = _wrapper(box)
     assert p.returncode == 1, p.stdout + p.stderr
-    assert "keyfile or supplicant config is still there" in p.stdout
+    assert "keyfile, supplicant config or network file is still there" in p.stdout
     assert not any(c.startswith("uninstall") for c in _calls(box))
 
 
@@ -443,3 +459,49 @@ def test_an_odd_state_dir_is_never_cleared_recursively(box):
                        capture_output=True, text=True, timeout=120)
     assert p.returncode == 1, p.stdout + p.stderr
     assert (box["root"] / "relative" / "state" / "bundles").exists()
+
+
+def test_a_reused_volume_without_labels_is_removed_by_its_mounted_name(box):
+    # Compose reuses an existing volume (a restored database) without adding its
+    # labels; the mount, not a label, names it.
+    (box["stub"] / "volume").write_text("restored-db\nother_postgres-data\n", newline="\n")
+    (box["stub"] / "mount").write_text("restored-db\n", newline="\n")
+    (box["stub"] / "down_rc").write_text("124")
+    p = _wrapper(box)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert _volumes(box) == ["other_postgres-data"]
+
+
+def test_a_retry_after_the_container_is_gone_still_knows_the_volume(box):
+    (box["stub"] / "volume").write_text("restored-db\n", newline="\n")
+    (box["stub"] / "mount").write_text("restored-db\n", newline="\n")
+    (box["stub"] / "down_rc").write_text("1")
+    (box["stub"] / "volume_sticks").write_text("")
+    assert _wrapper(box).returncode == 1
+    (box["stub"] / "mount").unlink()                 # netmon-postgres is gone now
+    (box["stub"] / "volume_sticks").unlink()
+    p = _wrapper(box)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert _volumes(box) == []
+
+
+def test_a_networkd_file_left_behind_keeps_the_timer(box, tmp_path):
+    nd = tmp_path / "networkd"
+    nd.mkdir()
+    (nd / "05-netmon-wifi-district.network").write_text("[Match]")
+    env = {**box["env"], "NETMON_NETWORKD_RUN_DIR": _posix(nd)}
+    (box["stub"] / "rm_sticks").write_text("")
+    p = subprocess.run([box["bash"], "scripts/netmon-checkin.sh"], cwd=box["root"], env=env,
+                       capture_output=True, text=True, timeout=120)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "network file is still there" in p.stdout
+
+
+def test_a_running_supplicant_keeps_the_timer(box):
+    pg = box["stub"] / "bin" / "pgrep"
+    pg.write_text('#!/usr/bin/env bash\n[[ -f "$STUB_DIR/supplicant" ]] && exit 0; exit 1\n', newline="\n")
+    pg.chmod(pg.stat().st_mode | stat.S_IEXEC)
+    (box["stub"] / "supplicant").write_text("")
+    p = _wrapper(box)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "wpa_supplicant is still running" in p.stdout

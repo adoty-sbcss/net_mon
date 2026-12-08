@@ -98,11 +98,19 @@ wipe_pushed_secrets() {
              ${NETMON_PROVISIONING_FILE:+"$NETMON_PROVISIONING_FILE"}; do
         as_root rm -f "$f" || { log "WARN: could not remove $f"; failed=1; }
     done
-    # A recursive delete only under an absolute state dir that is not / (an odd
-    # NETMON_STATE_DIR override must not aim it anywhere else).
+    # A recursive delete only under a RESOLVED absolute state dir that is not / (an
+    # odd NETMON_STATE_DIR override, /./ or a symlink to /, must not aim it anywhere
+    # else). A state dir that is not there has nothing to clear.
+    local sd=""
     case "$STATE_DIR" in
-        /?*) as_root rm -rf "$STATE_DIR"/bundles "$STATE_DIR"/db-snapshots \
-                 || { log "WARN: could not remove the bundles and database snapshots"; failed=1; } ;;
+        /?*) if [ -d "$STATE_DIR" ]; then
+                 sd="$(as_root realpath -e -- "$STATE_DIR")" || sd=""
+                 case "$sd" in
+                     /?*) as_root rm -rf "$sd"/bundles "$sd"/db-snapshots \
+                              || { log "WARN: could not remove the bundles and database snapshots"; failed=1; } ;;
+                     *) log "WARN: refusing to clear bundles under the state dir '$STATE_DIR' ('$sd')"; failed=1 ;;
+                 esac
+             fi ;;
         *) log "WARN: refusing to clear bundles under the state dir '$STATE_DIR'"; failed=1 ;;
     esac
     # The analysis radio's joins, NetworkManager or networkd (lib/wifi.sh).
@@ -112,46 +120,89 @@ wipe_pushed_secrets() {
           done
           wifi_leave_all ) >/dev/null 2>&1 || { log "WARN: could not leave the Wi-Fi networks"; failed=1; }
     fi
-    # wifi_leave_all is best-effort by design (it ignores failures), so check the
-    # result: no netmon-wifi-* connection, keyfile or supplicant config is left.
-    # Output is captured, not piped into grep -q: under pipefail an early-exiting grep
-    # (or ls failing on one empty glob) would fail the pipeline and hide a leftover.
-    local wifi_left=""
-    if command -v nmcli >/dev/null 2>&1; then
-        wifi_left="$(nmcli -t -f NAME con show 2>/dev/null || true)"
+    # wifi_leave_all is best-effort by design (it ignores its own failures), so check
+    # the result, and count a check that could not run as a failure too:
+    #   - NetworkManager, when it is running, holds no netmon-wifi-* connection;
+    #   - no keyfile, supplicant config or networkd .network file of ours is left;
+    #   - no wpa_supplicant of ours still runs (it holds the PSK in memory).
+    # Output is captured, never piped into grep -q (under pipefail an early grep exit
+    # would turn a leftover into a miss).
+    local wifi_left="" rc d glob
+    if command -v nmcli >/dev/null 2>&1 \
+        && [ "$(nmcli -t -f RUNNING general 2>/dev/null || true)" = running ]; then
+        if ! wifi_left="$(nmcli -t -f NAME con show 2>/dev/null)"; then
+            log "WARN: could not list the NetworkManager connections"; failed=1
+        elif [[ $'\n'"$wifi_left" == *$'\n'netmon-wifi-* ]]; then
+            log "WARN: a netmon-wifi NetworkManager connection is still there"; failed=1
+        fi
     fi
-    if [[ $'\n'"$wifi_left" == *$'\n'netmon-wifi-* ]]; then
-        log "WARN: a netmon-wifi NetworkManager connection is still there"; failed=1
-    fi
-    wifi_left="$(as_root sh -c "ls -d '${NETMON_NM_KEYFILE_DIR:-/etc/NetworkManager/system-connections}'/netmon-wifi-*.nmconnection \
-            '${NETMON_WPA_RUN_DIR:-/run/netmon-wifi}'/netmon-wifi-*.conf 2>/dev/null" || true)"
-    if [ -n "$wifi_left" ]; then
-        log "WARN: a netmon-wifi keyfile or supplicant config is still there"; failed=1
+    for d in "${NETMON_NM_KEYFILE_DIR:-/etc/NetworkManager/system-connections}|netmon-wifi-*.nmconnection" \
+             "${NETMON_WPA_RUN_DIR:-/run/netmon-wifi}|netmon-wifi-*.conf" \
+             "${NETMON_NETWORKD_RUN_DIR:-/run/systemd/network}|05-netmon-wifi-*.network"; do
+        glob="${d##*|}"; d="${d%|*}"
+        [ -d "$d" ] || continue
+        if ! wifi_left="$(as_root find "$d" -maxdepth 1 -name "$glob" -print)"; then
+            log "WARN: could not look for netmon-wifi files in $d"; failed=1
+        elif [ -n "$wifi_left" ]; then
+            log "WARN: a netmon-wifi keyfile, supplicant config or network file is still there ($d)"; failed=1
+        fi
+    done
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -f -- 'wpa_supplicant.*netmon-wifi-' >/dev/null 2>&1; rc=$?
+        case "$rc" in
+            0) log "WARN: a netmon-wifi wpa_supplicant is still running"; failed=1 ;;
+            1) ;;
+            *) log "WARN: could not look for a running netmon-wifi wpa_supplicant"; failed=1 ;;
+        esac
     fi
     [ "$failed" -eq 0 ] && log "pushed credentials wiped (SNMP, Wi-Fi, DHCP and device logins, tokens, keys, bundles, snapshots)"
     return "$failed"
 }
+# The database volume's exact names, one per line: what netmon-postgres mounts at
+# the data dir, the name its compose project gives it, and the default project's.
+# Never a label search: com.docker.compose.volume holds only the key, so it also
+# matches another compose project's postgres-data (Codex SEC16-09).
+db_volume_names() {
+    local proj
+    as_root docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' netmon-postgres || true
+    proj="$(as_root docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' netmon-postgres || true)"
+    [ -n "$proj" ] && echo "${proj}_postgres-data"
+    proj="$(printf '%s' "${COMPOSE_PROJECT_NAME:-$(basename "$REPO_DIR")}" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9_-')"
+    [ -n "$proj" ] && echo "${proj}_postgres-data"
+    return 0
+}
 decommission_box() {
-    local failed=0 u left vols v
+    local failed=0 u left v all vol_names vol_record="$STATE_DIR/decommission-volumes"
     log "DECOMMISSIONED by the dashboard: stopping and wiping this sensor"
     for u in "${DECOMMISSION_STOP_UNITS[@]}"; do
         as_root systemctl stop "$u.timer" "$u.service" >/dev/null || true
     done
+    # Before the teardown, while netmon-postgres can still say what it mounts. The
+    # names are recorded, so a retry after the container is gone still knows them.
+    vol_names="$(as_root cat "$vol_record" || true)"
+    vol_names="$(printf '%s\n%s\n' "$vol_names" "$(db_volume_names)" | sed '/^$/d' | sort -u)"
+    if [ -n "$vol_names" ]; then
+        printf '%s\n' "$vol_names" | as_root tee "$vol_record" >/dev/null || true
+    fi
     if ! timeout 180 "${DC[@]}" down -v --remove-orphans >/dev/null 2>&1; then
         log "WARN: docker compose down failed; removing the containers directly"
         as_root docker rm -f -v netmon-collector netmon-postgres netmon-checkin-oneshot >/dev/null || true
     fi
     # The database volume (the snmp_credentials table) must be gone: `docker rm -v`
     # keeps NAMED volumes, and a down that timed out may not have reached it.
-    for v in $(as_root docker volume ls -q --filter label=com.docker.compose.volume=postgres-data); do
+    for v in $vol_names; do
         as_root docker volume rm -f "$v" >/dev/null || true
     done
-    if ! vols="$(as_root docker volume ls -q --filter label=com.docker.compose.volume=postgres-data)"; then
+    if ! all="$(as_root docker volume ls -q)"; then
         log "WARN: docker did not list its volumes, so the database volume may still be there"
         failed=1
-    elif [ -n "$vols" ]; then
-        log "WARN: the NetMon database volume is still there ($vols)"
-        failed=1
+    else
+        for v in $vol_names; do
+            if [[ $'\n'"$all"$'\n' == *$'\n'"$v"$'\n'* ]]; then
+                log "WARN: the NetMon database volume $v is still there"
+                failed=1
+            fi
+        done
     fi
     if ! left="$(timeout 60 "${DC[@]}" ps -aq 2>/dev/null)"; then
         log "WARN: docker did not answer, so the stack may still be up"
