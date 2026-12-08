@@ -34,6 +34,10 @@ if [[ "$(id -u)" -ne 0 ]] && ! command -v sudo >/dev/null 2>&1; then
     exit 1
 fi
 
+# SEC-16: a reinstall is how a decommissioned box comes back.
+rm -f "${NETMON_STATE_DIR:-/var/lib/netmon}/decommissioned" "${NETMON_STATE_DIR:-/var/lib/netmon}/decommission-count" 2>/dev/null \
+    || sudo rm -f "${NETMON_STATE_DIR:-/var/lib/netmon}/decommissioned" "${NETMON_STATE_DIR:-/var/lib/netmon}/decommission-count" 2>/dev/null || true
+
 # --- 1. Locate the deploy-page provisioning file --------------------------
 PROV="$(provisioning_file_path 2>/dev/null || true)"
 if [[ -z "${PROV:-}" ]]; then

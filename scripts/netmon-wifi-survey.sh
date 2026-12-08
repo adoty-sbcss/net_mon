@@ -23,6 +23,13 @@
 
 set -euo pipefail
 
+# SEC-16: a box its dashboard decommissioned (deleted or refused) does nothing until
+# it is reinstalled; install.sh / setup.sh clear the marker.
+if [ -e "${NETMON_STATE_DIR:-/var/lib/netmon}/decommissioned" ]; then
+    echo "netmon: this sensor was decommissioned by its dashboard; nothing to do (reinstall to bring it back)"
+    exit 0
+fi
+
 # Default-ON gate: the timer is installed fleet-wide and the survey runs unless
 # NETMON_WIFI_SURVEY_ENABLED is explicitly false/0/no in the env file — the SAME
 # flag the collector reads to decide whether to ship the result. A box with no

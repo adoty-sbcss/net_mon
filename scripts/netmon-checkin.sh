@@ -61,6 +61,53 @@ else
 fi
 ensure_env_readable
 
+# SEC-16: the dashboard says this box is DECOMMISSIONED (it was deleted or refused):
+# three consecutive check-ins answered 410 { decommissioned: true }, recorded by the
+# check-in as a marker file (exit 13). Stop the stack (volumes are kept) and remove
+# every NetMon timer, this one included, so nothing runs until someone reinstalls
+# (install.sh / setup.sh clear the marker). Owner decision (2026-12-08): the box also
+# WIPES what the dashboard pushed to it, so a decommissioned box left on a shelf holds
+# no district secrets.
+DECOMMISSIONED_MARKER="${NETMON_STATE_DIR:-/var/lib/netmon}/decommissioned"
+NETMON_ENV="${NETMON_ENV_FILE:-/etc/netmon/netmon.env}"
+STATE_DIR="${NETMON_STATE_DIR:-/var/lib/netmon}"
+as_root() { "$@" 2>/dev/null || sudo -n "$@" 2>/dev/null; }
+# Pushed secrets: secret env values blanked (the keys stay, so a reinstall finds the
+# file it expects), secret side files removed, and NetworkManager's Wi-Fi joins
+# deleted. Runs BEFORE the timers and the sudoers drop-in are removed (it needs sudo).
+wipe_pushed_secrets() {
+    if [ -f "$NETMON_ENV" ]; then
+        as_root sed -i -E 's/^(NETMON_[A-Z0-9_]*(PASSWORD|SECRET|TOKEN|BOOTSTRAP_KEY|COMMUNITIES|CREDENTIAL[A-Z0-9_]*))=.*/\1=/' "$NETMON_ENV" \
+            || log "WARN: could not blank the secrets in $NETMON_ENV"
+    fi
+    for f in enroll-token wifi-profiles.json dhcp-targets.json dhcp-tls-pins.json \
+             device-config-targets.json device_configs.json device-config-redact.key; do
+        as_root rm -f "$STATE_DIR/$f" || log "WARN: could not remove $STATE_DIR/$f"
+    done
+    as_root rm -f /etc/netmon/snmp.yaml || true
+    if command -v nmcli >/dev/null 2>&1; then
+        for c in $(nmcli -t -f NAME con show 2>/dev/null | grep '^netmon-wifi-'); do
+            as_root nmcli con delete "$c" >/dev/null || log "WARN: could not delete Wi-Fi connection $c"
+        done
+    fi
+    log "pushed credentials wiped (SNMP, Wi-Fi, DHCP and device logins, tokens, keys)"
+}
+decommission_box() {
+    log "DECOMMISSIONED by the dashboard: stopping the NetMon stack and removing its timers"
+    "${DC[@]}" down >/dev/null 2>&1 || log "WARN: docker compose down failed"
+    wipe_pushed_secrets
+    if [ -x "$REPO_DIR/scripts/install-auto-update.sh" ]; then
+        "$REPO_DIR/scripts/install-auto-update.sh" --uninstall 2>&1 \
+            | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done || true
+    fi
+    log "this sensor is stopped; reinstall it to bring it back"
+}
+if [ -e "$DECOMMISSIONED_MARKER" ]; then
+    # A stop that did not finish (a timer still fires): finish it.
+    decommission_box
+    exit 0
+fi
+
 # Host actions left over from an earlier cycle: a request the box never drained
 # (it rebooted between the check-in that queued it and the drain), or an action a
 # reboot or kill cut short (host-action.sh's in-flight record). Picked up on any
@@ -267,6 +314,9 @@ elif [ "$rc" = "12" ]; then
     else
         log "scripts/host-action.sh missing; cannot run host action"
     fi
+    exit 0
+elif [ "$rc" = "13" ]; then
+    decommission_box
     exit 0
 elif [ "$rc" = "0" ]; then
     log "check-in ok"
