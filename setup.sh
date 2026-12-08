@@ -13,6 +13,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 REPO_DIR="$(pwd)"
 
+# SEC-16: a reinstall is how a decommissioned box comes back.
+rm -f "${NETMON_STATE_DIR:-/var/lib/netmon}/decommissioned" "${NETMON_STATE_DIR:-/var/lib/netmon}/decommission-count" "${NETMON_STATE_DIR:-/var/lib/netmon}/decommission-volume" 2>/dev/null \
+    || sudo rm -f "${NETMON_STATE_DIR:-/var/lib/netmon}/decommissioned" "${NETMON_STATE_DIR:-/var/lib/netmon}/decommission-count" "${NETMON_STATE_DIR:-/var/lib/netmon}/decommission-volume" 2>/dev/null || true
+
 # --- load shared modules --------------------------------------------------
 
 . "./lib/common.sh"

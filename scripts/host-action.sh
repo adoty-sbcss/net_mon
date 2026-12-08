@@ -32,6 +32,13 @@
 
 set -uo pipefail   # NOT -e: inspect each action's result, keep draining
 
+# SEC-16: a box its dashboard decommissioned (deleted or refused) does nothing until
+# it is reinstalled; install.sh / setup.sh clear the marker.
+if [ -e "${NETMON_STATE_DIR:-/var/lib/netmon}/decommissioned" ]; then
+    echo "netmon: this sensor was decommissioned by its dashboard; nothing to do (reinstall to bring it back)"
+    exit 0
+fi
+
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # REL-8: the image gate and the update lock (defines no log; safe to source).
 # shellcheck source=../lib/update-common.sh

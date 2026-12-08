@@ -61,6 +61,220 @@ else
 fi
 ensure_env_readable
 
+# SEC-16: the dashboard says this box is DECOMMISSIONED (it was deleted or refused):
+# three consecutive check-ins answered 410 { decommissioned: true }, recorded by the
+# check-in as a marker file (exit 13). Owner decision (2026-12-08): the box stops AND
+# wipes what it holds for the district, so a box left on a shelf holds no district
+# secrets. The stop, in order:
+#   1. every other NetMon timer and any run of it in flight is stopped (an update or
+#      a deep refresh past its own marker check would bring the stack back up);
+#   2. the stack goes down WITH its database volume (the snmp_credentials table keeps
+#      every working community in plain text), and is checked to be gone;
+#   3. the wipe: secret env values blanked, secret state files, the provisioning file
+#      (the bootstrap key), hourly bundles and database snapshots (both carry the SNMP
+#      credentials) removed, and the analysis radio's Wi-Fi joins left (both backends);
+#   4. only when 2 and 3 fully succeeded: every NetMon timer and the sudoers drop-in
+#      are removed (install-auto-update.sh --uninstall).
+# A step that fails leaves this timer in place, and the next run finishes the stop
+# (the marker check below runs first, before the lock and the check-in). A reinstall
+# (install.sh / setup.sh clear the marker) is the only way back.
+DECOMMISSIONED_MARKER="${NETMON_STATE_DIR:-/var/lib/netmon}/decommissioned"
+STATE_DIR="${NETMON_STATE_DIR:-/var/lib/netmon}"
+ETC_DIR="${NETMON_ETC_DIR:-/etc/netmon}"
+NETMON_ENV="${NETMON_ENV_FILE:-$ETC_DIR/netmon.env}"
+DECOMMISSION_STOP_UNITS=(netmon-update netmon-deep-refresh netmon-watchdog netmon-console-poll
+                         netmon-wifi-survey netmon-wifi-experience)
+as_root() { "$@" 2>/dev/null || sudo -n "$@" 2>/dev/null; }
+wipe_pushed_secrets() {
+    local failed=0 f
+    if [ -f "$NETMON_ENV" ]; then
+        as_root sed -i -E 's/^(NETMON_[A-Z0-9_]*(PASSWORD|SECRET|TOKEN|BOOTSTRAP_KEY|COMMUNITIES|CREDENTIAL[A-Z0-9_]*))=.*/\1=/' "$NETMON_ENV" \
+            || { log "WARN: could not blank the secrets in $NETMON_ENV"; failed=1; }
+    fi
+    for f in "$STATE_DIR"/enroll-token "$STATE_DIR"/wifi-profiles.json "$STATE_DIR"/dhcp-targets.json \
+             "$STATE_DIR"/dhcp-tls-pins.json "$STATE_DIR"/device-config-targets.json \
+             "$STATE_DIR"/device_configs.json "$STATE_DIR"/device-config-redact.key \
+             "$ETC_DIR"/snmp.yaml "$ETC_DIR"/provisioning.env "$REPO_DIR"/config/provisioning.env \
+             ${NETMON_PROVISIONING_FILE:+"$NETMON_PROVISIONING_FILE"}; do
+        as_root rm -f "$f" || { log "WARN: could not remove $f"; failed=1; }
+    done
+    # A recursive delete only under a RESOLVED absolute state dir that is not / (an
+    # odd NETMON_STATE_DIR override, /./ or a symlink to /, must not aim it anywhere
+    # else). A state dir that is not there has nothing to clear.
+    local sd=""
+    case "$STATE_DIR" in
+        /?*) if as_root test -d "$STATE_DIR"; then
+                 sd="$(as_root realpath -e -- "$STATE_DIR")" || sd=""
+                 case "$sd" in
+                     /?*) as_root rm -rf "$sd"/bundles "$sd"/db-snapshots \
+                              || { log "WARN: could not remove the bundles and database snapshots"; failed=1; } ;;
+                     *) log "WARN: refusing to clear bundles under the state dir '$STATE_DIR' ('$sd')"; failed=1 ;;
+                 esac
+             fi ;;
+        *) log "WARN: refusing to clear bundles under the state dir '$STATE_DIR'"; failed=1 ;;
+    esac
+    # The analysis radio's joins, NetworkManager or networkd (lib/wifi.sh).
+    if [ -f "$REPO_DIR/lib/wifi.sh" ]; then
+        ( for _lib in common.sh paths.sh envfile.sh wifi.sh; do
+              [ -f "$REPO_DIR/lib/$_lib" ] && . "$REPO_DIR/lib/$_lib"
+          done
+          wifi_leave_all ) >/dev/null 2>&1 || { log "WARN: could not leave the Wi-Fi networks"; failed=1; }
+    fi
+    # wifi_leave_all is best-effort by design (it ignores its own failures), so check
+    # the result, and count a check that could not run as a failure too:
+    #   - NetworkManager, when it is running, holds no netmon-wifi-* connection;
+    #   - no keyfile, supplicant config or networkd .network file of ours is left;
+    #   - no wpa_supplicant of ours still runs (it holds the PSK in memory).
+    # Output is captured, never piped into grep -q (under pipefail an early grep exit
+    # would turn a leftover into a miss).
+    local wifi_left="" rc d glob
+    local nm_state="" nm_rc=0
+    if command -v nmcli >/dev/null 2>&1; then
+        nm_state="$(nmcli -t -f RUNNING general 2>/dev/null)" || nm_rc=$?
+        # nmcli exits 8 when NetworkManager is not running: nothing is loaded in it.
+        if [ "$nm_rc" -ne 0 ] && [ "$nm_rc" -ne 8 ]; then
+            log "WARN: could not ask NetworkManager whether it is running"; failed=1
+        fi
+    fi
+    if [ "$nm_rc" -eq 0 ] && [ "$nm_state" = running ]; then
+        if ! wifi_left="$(nmcli -t -f NAME con show 2>/dev/null)"; then
+            log "WARN: could not list the NetworkManager connections"; failed=1
+        elif [[ $'\n'"$wifi_left" == *$'\n'netmon-wifi-* ]]; then
+            log "WARN: a netmon-wifi NetworkManager connection is still there"; failed=1
+        fi
+    fi
+    for d in "${NETMON_NM_KEYFILE_DIR:-/etc/NetworkManager/system-connections}|netmon-wifi-*.nmconnection" \
+             "${NETMON_WPA_RUN_DIR:-/run/netmon-wifi}|netmon-wifi-*.conf" \
+             "${NETMON_NETWORKD_RUN_DIR:-/run/systemd/network}|05-netmon-wifi-*.network"; do
+        glob="${d##*|}"; d="${d%|*}"
+        as_root test -d "$d" || continue
+        if ! wifi_left="$(as_root find "$d" -maxdepth 1 -name "$glob" -print)"; then
+            log "WARN: could not look for netmon-wifi files in $d"; failed=1
+        elif [ -n "$wifi_left" ]; then
+            log "WARN: a netmon-wifi keyfile, supplicant config or network file is still there ($d)"; failed=1
+        fi
+    done
+    if command -v pgrep >/dev/null 2>&1; then
+        pgrep -f -- 'wpa_supplicant.*netmon-wifi-' >/dev/null 2>&1; rc=$?
+        case "$rc" in
+            0) log "WARN: a netmon-wifi wpa_supplicant is still running"; failed=1 ;;
+            1) ;;
+            *) log "WARN: could not look for a running netmon-wifi wpa_supplicant"; failed=1 ;;
+        esac
+    fi
+    [ "$failed" -eq 0 ] && log "pushed credentials wiped (SNMP, Wi-Fi, DHCP and device logins, tokens, keys, bundles, snapshots)"
+    return "$failed"
+}
+# The database volume, by ownership evidence only: the name netmon-postgres mounts
+# at its data dir. No label search (com.docker.compose.volume holds only the key, so
+# it matches other projects' postgres-data) and no guessed project names (Codex
+# SEC16-09). Prints the name (or nothing: no such container); fails when docker
+# could not answer, so an unknown is never mistaken for "no volume".
+db_volume_from_container() {
+    local id
+    id="$(as_root docker ps -aq --filter 'name=^netmon-postgres$')" || return 1
+    [ -n "$id" ] || return 0
+    as_root docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$id"
+}
+# The database volume's name as THIS compose project resolves it (project name,
+# .env and all): the name `down -v` itself would remove. Compose only warns when an
+# in-use volume survives `down -v` (Codex SEC16-12), so the name is verified after.
+compose_db_volume() {
+    local cfg
+    cfg="$(timeout 60 "${DC[@]}" config 2>/dev/null)" || return 1
+    # The top-level volumes: block, its postgres-data: entry, and that entry's own
+    # name: (any indent width; a line no deeper than the entry ends it).
+    awk '/^volumes:/ {v=1; next}
+         v && /^[^ ]/ {v=0}
+         v && !p && /^ +postgres-data: *$/ {p=1; match($0, /^ */); ind=RLENGTH; next}
+         p { match($0, /^ */); if (RLENGTH <= ind) p=0 }
+         p && /^ +name:/ {gsub(/["'"'"']/, "", $2); print $2; exit}' <<< "$cfg"
+}
+decommission_box() {
+    local failed=0 u left v all mounted project_vol recorded="" vol_names vol_record="$STATE_DIR/decommission-volume"
+    log "DECOMMISSIONED by the dashboard: stopping and wiping this sensor"
+    for u in "${DECOMMISSION_STOP_UNITS[@]}"; do
+        as_root systemctl stop "$u.timer" "$u.service" >/dev/null || true
+    done
+    # Before the teardown, while netmon-postgres can still say what it mounts. The
+    # name is recorded (and read back) first, so a retry after the container is gone
+    # still knows it; a failure here stops before anything is torn down.
+    if ! mounted="$(db_volume_from_container)"; then
+        log "WARN: docker could not say which volume holds the database; not stopping yet"
+        log "the stop did not finish; this timer stays, and the next run tries again"
+        return 1
+    fi
+    if ! project_vol="$(compose_db_volume)" || [ -z "$project_vol" ]; then
+        log "WARN: docker compose could not say which volume holds the database; not stopping yet"
+        log "the stop did not finish; this timer stays, and the next run tries again"
+        return 1
+    fi
+    if as_root test -e "$vol_record"; then
+        recorded="$(as_root cat "$vol_record")" || {
+            log "WARN: could not read $vol_record"; log "the stop did not finish; this timer stays, and the next run tries again"; return 1; }
+    fi
+    vol_names="$(printf '%s\n%s\n%s\n' "$recorded" "$mounted" "$project_vol" | sed '/^$/d' | sort -u)"
+    if [ -n "$vol_names" ] && [ "$vol_names" != "$recorded" ]; then
+        if ! as_root sh -c 'printf "%s\n" "$1" > "$2.tmp" && mv -f "$2.tmp" "$2"' _ "$vol_names" "$vol_record" \
+            || [ "$(as_root cat "$vol_record")" != "$vol_names" ]; then
+            log "WARN: could not record the database volume in $vol_record; not stopping yet"
+            log "the stop did not finish; this timer stays, and the next run tries again"
+            return 1
+        fi
+    fi
+    if ! timeout 180 "${DC[@]}" down -v --remove-orphans >/dev/null 2>&1; then
+        log "WARN: docker compose down failed; removing the containers directly"
+        as_root docker rm -f -v netmon-collector netmon-postgres netmon-checkin-oneshot >/dev/null || true
+    fi
+    # The database volume (the snmp_credentials table) must be gone: `docker rm -v`
+    # keeps NAMED volumes, and a down that timed out may not have reached it.
+    for v in $vol_names; do
+        as_root docker volume rm -f "$v" >/dev/null || true
+    done
+    if ! all="$(as_root docker volume ls -q)"; then
+        log "WARN: docker did not list its volumes, so the database volume may still be there"
+        failed=1
+    else
+        # Each name verified gone leaves the record at once: only the names still
+        # present are kept, so no deleted name waits for a NEW volume to take it.
+        local still=""
+        for v in $vol_names; do
+            if [[ $'\n'"$all"$'\n' == *$'\n'"$v"$'\n'* ]]; then
+                log "WARN: the NetMon database volume $v is still there"
+                failed=1; still="${still:+$still$'\n'}$v"
+            fi
+        done
+        if [ -z "$still" ]; then
+            as_root rm -f "$vol_record" || { log "WARN: could not clear $vol_record"; failed=1; }
+        elif ! as_root sh -c 'printf "%s\n" "$1" > "$2.tmp" && mv -f "$2.tmp" "$2"' _ "$still" "$vol_record"; then
+            log "WARN: could not update $vol_record"; failed=1
+        fi
+    fi
+    if ! left="$(timeout 60 "${DC[@]}" ps -aq 2>/dev/null)"; then
+        log "WARN: docker did not answer, so the stack may still be up"
+        failed=1
+    elif [ -n "$left" ]; then
+        log "WARN: NetMon containers are still there after the stop"
+        failed=1
+    fi
+    wipe_pushed_secrets || failed=1
+    if [ "$failed" -ne 0 ]; then
+        log "the stop did not finish; this timer stays, and the next run tries again"
+        return 1
+    fi
+    if [ -x "$REPO_DIR/scripts/install-auto-update.sh" ]; then
+        "$REPO_DIR/scripts/install-auto-update.sh" --uninstall 2>&1 \
+            | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done || true
+    fi
+    as_root rm -f "$vol_record" || true
+    log "this sensor is stopped and wiped; reinstall it to bring it back"
+}
+if [ -e "$DECOMMISSIONED_MARKER" ]; then
+    # A stop that did not finish (this timer still fires): finish it.
+    decommission_box || exit 1
+    exit 0
+fi
+
 # Host actions left over from an earlier cycle: a request the box never drained
 # (it rebooted between the check-in that queued it and the drain), or an action a
 # reboot or kill cut short (host-action.sh's in-flight record). Picked up on any
@@ -267,6 +481,9 @@ elif [ "$rc" = "12" ]; then
     else
         log "scripts/host-action.sh missing; cannot run host action"
     fi
+    exit 0
+elif [ "$rc" = "13" ]; then
+    decommission_box || exit 1
     exit 0
 elif [ "$rc" = "0" ]; then
     log "check-in ok"

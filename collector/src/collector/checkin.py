@@ -62,6 +62,9 @@ HOST_CONSOLE_REQUEST_FILE = Path("/var/lib/netmon/host-console-request")
 EXIT_CONFIG_CHANGED = 10
 EXIT_UPDATE_REQUESTED = 11
 EXIT_HOST_ACTION = 12
+# SEC-16: the dashboard decommissioned this box (deleted or refused); the host
+# wrapper stops the stack and removes the timers (scripts/netmon-checkin.sh).
+EXIT_DECOMMISSIONED = 13
 
 # Baked-in default dashboard URL (public hostname, not a secret). Used when
 # NETMON_DASHBOARD_URL is unset OR blank, so a box can never silently fail to
@@ -95,10 +98,56 @@ def _post_status(url: str, token: str | None, body: dict) -> tuple[dict | None, 
             return json.loads(raw), resp.status
     except urllib.error.HTTPError as exc:
         log.warning("checkin http error", status=exc.code, url=url)
+        # SEC-16: keep a 410's JSON body; it is how the dashboard says
+        # "decommissioned" (a proxy's bare 410 carries no such body).
+        global _LAST_ERROR_BODY
+        _LAST_ERROR_BODY = None
+        if exc.code == 410:
+            try:
+                parsed = json.loads(exc.read().decode("utf-8") or "null")
+                _LAST_ERROR_BODY = parsed if isinstance(parsed, dict) else None
+            except Exception:  # noqa: BLE001
+                _LAST_ERROR_BODY = None
         return None, exc.code
     except Exception as exc:  # noqa: BLE001 — network is best-effort
         log.warning("checkin request failed", error=str(exc), url=url)
         return None, None
+
+
+_LAST_ERROR_BODY: dict | None = None
+
+# --- SEC-16: decommissioned by the dashboard -----------------------------------
+# A deleted or refused box's token gets 410 { decommissioned: true }. On THREE
+# consecutive check-ins saying so (persisted across runs, like the 401 counter, so
+# one odd answer is never enough), the box writes a marker and exits 13; the host
+# wrapper then stops the stack and removes the timers. Anything else resets the
+# count: a 410 without that body (a proxy, a misrouted request) is not a verdict.
+DECOMMISSION_COUNT_FILE = Path("/var/lib/netmon/decommission-count")
+DECOMMISSIONED_MARKER = Path("/var/lib/netmon/decommissioned")
+DECOMMISSION_THRESHOLD = 3
+
+
+def _note_decommission(status: int | None) -> bool:
+    """True when this check-in completes three consecutive decommissioned answers."""
+    import time
+
+    body = _LAST_ERROR_BODY if status == 410 else None
+    if not (isinstance(body, dict) and body.get("decommissioned") is True):
+        if _read_int_file(DECOMMISSION_COUNT_FILE) != 0:
+            _write_int_file(DECOMMISSION_COUNT_FILE, 0)
+        return False
+    count = _read_int_file(DECOMMISSION_COUNT_FILE) + 1
+    _write_int_file(DECOMMISSION_COUNT_FILE, count)
+    log.warning("dashboard says this sensor is decommissioned", consecutive=count, threshold=DECOMMISSION_THRESHOLD)
+    if count < DECOMMISSION_THRESHOLD:
+        return False
+    try:
+        DECOMMISSIONED_MARKER.write_text(json.dumps({"at": time.time(), "consecutive": count}) + "\n")
+    except Exception as exc:  # noqa: BLE001
+        log.error("could not write the decommissioned marker", error=str(exc))
+        return False
+    audit("sensor_decommissioned", consecutive=count)
+    return True
 
 
 def _post(url: str, token: str | None, body: dict) -> dict | None:
@@ -2841,6 +2890,7 @@ def run_checkin() -> int:
     url = (settings.dashboard_url or DEFAULT_DASHBOARD_URL).rstrip("/")
     if not url:
         log.info("checkin skipped: no dashboard URL configured")
+        _note_decommission(None)   # SEC-16: not a decommissioned answer
         return 0
 
     token = _current_token(settings)
@@ -2849,6 +2899,7 @@ def run_checkin() -> int:
         if not token:
             log.info("checkin skipped: not enrolled (set NETMON_ENROLL_TOKEN, or "
                      "NETMON_BOOTSTRAP_KEY + identity slugs for auto-enroll)")
+            _note_decommission(None)
             return 0
 
     # REL-11: no wait for the database. The check-in is the box's line to the
@@ -2935,6 +2986,8 @@ def run_checkin() -> int:
     # rotated dashboard-side) — track them and self-heal a file-sourced token so
     # the box can auto-re-pair instead of 401ing silently forever.
     _note_checkin_auth(settings, http_status)
+    if _note_decommission(http_status):
+        return EXIT_DECOMMISSIONED
     if resp is None:
         # The check-in failed — a WAN outage, a dead uplink, or a dashboard that is
         # down. That is PRECISELY when a latency sample is worth having, and until

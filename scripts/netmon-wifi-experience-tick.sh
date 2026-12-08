@@ -17,6 +17,13 @@
 
 set -uo pipefail
 
+# SEC-16: a box its dashboard decommissioned (deleted or refused) does nothing until
+# it is reinstalled; install.sh / setup.sh clear the marker.
+if [ -e "${NETMON_STATE_DIR:-/var/lib/netmon}/decommissioned" ]; then
+    echo "netmon: this sensor was decommissioned by its dashboard; nothing to do (reinstall to bring it back)"
+    exit 0
+fi
+
 REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 for _lib in common.sh paths.sh envfile.sh; do
     # shellcheck source=/dev/null

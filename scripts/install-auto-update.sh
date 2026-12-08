@@ -51,13 +51,21 @@ fi
 
 if [[ "${1:-}" == "--uninstall" ]]; then
     echo "Disabling and removing NetMon update timers (and any legacy appmon-* units)..."
+    # netmon-checkin last: a decommissioned box runs this from that unit (SEC-16), and
+    # an uninstall cut short must leave the check-in timer to finish it next time.
+    ORDER=()
     for unit in "${UNITS[@]}" "${LEGACY_UNITS[@]}"; do
+        [[ "$unit" == netmon-checkin ]] || ORDER+=("$unit")
+    done
+    ORDER+=(netmon-checkin)
+    for unit in "${ORDER[@]}"; do
         $SUDO systemctl disable --now "${unit}.timer" 2>/dev/null || true
         $SUDO rm -f "/etc/systemd/system/${unit}.service" \
                     "/etc/systemd/system/${unit}.timer"
     done
-    $SUDO rm -f /etc/sudoers.d/netmon-update
+    # daemon-reload BEFORE the sudoers drop-in goes: after it, sudo -n is refused.
     $SUDO systemctl daemon-reload
+    $SUDO rm -f /etc/sudoers.d/netmon-update
     echo "Uninstalled (timers + sudoers drop-in removed)."
     exit 0
 fi
