@@ -176,8 +176,22 @@ db_volume_from_container() {
     [ -n "$id" ] || return 0
     as_root docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$id"
 }
+# The database volume's name as THIS compose project resolves it (project name,
+# .env and all): the name `down -v` itself would remove. Compose only warns when an
+# in-use volume survives `down -v` (Codex SEC16-12), so the name is verified after.
+compose_db_volume() {
+    local cfg
+    cfg="$(timeout 60 "${DC[@]}" config 2>/dev/null)" || return 1
+    # The top-level volumes: block, its postgres-data: entry, and that entry's own
+    # name: (any indent width; a line no deeper than the entry ends it).
+    awk '/^volumes:/ {v=1; next}
+         v && /^[^ ]/ {v=0}
+         v && !p && /^ +postgres-data: *$/ {p=1; match($0, /^ */); ind=RLENGTH; next}
+         p { match($0, /^ */); if (RLENGTH <= ind) p=0 }
+         p && /^ +name:/ {gsub(/["'"'"']/, "", $2); print $2; exit}' <<< "$cfg"
+}
 decommission_box() {
-    local failed=0 u left v all mounted recorded="" vol_names vol_record="$STATE_DIR/decommission-volume"
+    local failed=0 u left v all mounted project_vol recorded="" vol_names vol_record="$STATE_DIR/decommission-volume"
     log "DECOMMISSIONED by the dashboard: stopping and wiping this sensor"
     for u in "${DECOMMISSION_STOP_UNITS[@]}"; do
         as_root systemctl stop "$u.timer" "$u.service" >/dev/null || true
@@ -190,11 +204,16 @@ decommission_box() {
         log "the stop did not finish; this timer stays, and the next run tries again"
         return 1
     fi
+    if ! project_vol="$(compose_db_volume)" || [ -z "$project_vol" ]; then
+        log "WARN: docker compose could not say which volume holds the database; not stopping yet"
+        log "the stop did not finish; this timer stays, and the next run tries again"
+        return 1
+    fi
     if as_root test -e "$vol_record"; then
         recorded="$(as_root cat "$vol_record")" || {
             log "WARN: could not read $vol_record"; log "the stop did not finish; this timer stays, and the next run tries again"; return 1; }
     fi
-    vol_names="$(printf '%s\n%s\n' "$recorded" "$mounted" | sed '/^$/d' | sort -u)"
+    vol_names="$(printf '%s\n%s\n%s\n' "$recorded" "$mounted" "$project_vol" | sed '/^$/d' | sort -u)"
     if [ -n "$vol_names" ] && [ "$vol_names" != "$recorded" ]; then
         if ! as_root sh -c 'printf "%s\n" "$1" > "$2.tmp" && mv -f "$2.tmp" "$2"' _ "$vol_names" "$vol_record" \
             || [ "$(as_root cat "$vol_record")" != "$vol_names" ]; then
@@ -203,20 +222,12 @@ decommission_box() {
             return 1
         fi
     fi
-    local down_ok=1
     if ! timeout 180 "${DC[@]}" down -v --remove-orphans >/dev/null 2>&1; then
-        down_ok=0
         log "WARN: docker compose down failed; removing the containers directly"
         as_root docker rm -f -v netmon-collector netmon-postgres netmon-checkin-oneshot >/dev/null || true
     fi
     # The database volume (the snmp_credentials table) must be gone: `docker rm -v`
     # keeps NAMED volumes, and a down that timed out may not have reached it.
-    # Without the container and without a record, only compose's own down -v knows
-    # the volume; when that down failed, the next run tries again.
-    if [ -z "$vol_names" ] && [ "$down_ok" -ne 1 ]; then
-        log "WARN: the database volume is unknown and docker compose down failed"
-        failed=1
-    fi
     for v in $vol_names; do
         as_root docker volume rm -f "$v" >/dev/null || true
     done
@@ -224,12 +235,17 @@ decommission_box() {
         log "WARN: docker did not list its volumes, so the database volume may still be there"
         failed=1
     else
+        local gone=1
         for v in $vol_names; do
             if [[ $'\n'"$all"$'\n' == *$'\n'"$v"$'\n'* ]]; then
                 log "WARN: the NetMon database volume $v is still there"
-                failed=1
+                failed=1; gone=0
             fi
         done
+        if [ "$gone" -eq 1 ] && ! as_root rm -f "$vol_record"; then
+            log "WARN: could not clear $vol_record"
+            failed=1
+        fi
     fi
     if ! left="$(timeout 60 "${DC[@]}" ps -aq 2>/dev/null)"; then
         log "WARN: docker did not answer, so the stack may still be up"

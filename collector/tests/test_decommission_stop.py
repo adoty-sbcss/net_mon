@@ -178,6 +178,10 @@ case "$1" in
   down) rc="$(cat "$STUB_DIR/down_rc" 2>/dev/null || echo 0)"
         [[ "$rc" == 0 && "$*" == *" -v"* ]] && _vrm "$(cat "$STUB_DIR/mount" 2>/dev/null)"
         exit "$rc" ;;
+  config)
+        [[ -f "$STUB_DIR/config_rc" ]] && exit "$(cat "$STUB_DIR/config_rc")"
+        printf 'name: repo\nservices:\n  postgres:\n    image: postgres\nvolumes:\n  postgres-data:\n    name: repo_postgres-data\n'
+        exit 0 ;;
   inspect)
         [[ -f "$STUB_DIR/mount" ]] || exit 1
         [[ "$*" == *Mounts* ]] && cat "$STUB_DIR/mount"
@@ -520,13 +524,38 @@ def test_docker_not_saying_which_volume_stops_before_the_teardown(box):
     assert not any(" down " in c or c.startswith("docker rm") for c in calls), calls
 
 
-def test_no_evidence_and_a_failed_down_keeps_the_timer(box):
+def test_without_the_container_compose_still_names_the_volume(box):
     (box["stub"] / "mount").unlink()                  # no netmon-postgres container
     (box["stub"] / "down_rc").write_text("1")
     p = _wrapper(box)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert _volumes(box) == ["other_postgres-data"]
+
+
+def test_an_in_use_volume_that_down_leaves_keeps_the_timer(box):
+    # compose down -v exits 0 but only warns when the volume is in use elsewhere.
+    (box["stub"] / "mount").unlink()
+    (box["stub"] / "volume_sticks").write_text("")
+    p = _wrapper(box)
     assert p.returncode == 1, p.stdout + p.stderr
-    assert "database volume is unknown" in p.stdout
-    assert _volumes(box) == ["repo_postgres-data", "other_postgres-data"]   # nothing guessed
+    assert "database volume repo_postgres-data is still there" in p.stdout
+
+
+def test_compose_not_naming_the_volume_stops_before_the_teardown(box):
+    (box["stub"] / "config_rc").write_text("1")
+    p = _wrapper(box)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "not stopping yet" in p.stdout
+    assert not any(" down " in c for c in _calls(box))
+
+
+def test_the_record_goes_once_the_volume_is_verified_gone(box, tmp_path):
+    # A later step fails (a Wi-Fi join survives); the deleted volume's name must not
+    # stay recorded for a retry to aim at a new volume of the same name.
+    (box["stub"] / "wifi_sticks").write_text("")
+    p = _wrapper(box)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert not (box["state"] / "decommission-volume").exists()
 
 
 def test_the_record_is_cleared_after_a_finished_stop(box):
