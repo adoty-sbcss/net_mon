@@ -1,19 +1,31 @@
-"""SEC-16 (sensor side): a box its dashboard decommissioned stops itself.
+"""SEC-16 (sensor side): a box its dashboard decommissioned stops and wipes itself.
 
 The dashboard answers a deleted or refused box's token with 410
 { decommissioned: true }. Three consecutive such check-ins (persisted across runs)
-write a marker and exit 13; the wrapper then stops the stack and removes every
-timer; every scheduled script does nothing while the marker exists; only a
-reinstall clears it. A 410 without that body (a proxy) or any other answer resets
-the count.
+write a marker and exit 13. The wrapper then stops every other NetMon unit, takes
+the stack down WITH its database volume, wipes what the box holds for the district,
+and only when all of that worked removes the timers; a failed step keeps the
+check-in timer so the next run finishes the stop. Every scheduled script does
+nothing while the marker exists; only a reinstall clears it. A 410 without that
+body (a proxy) or any other answer resets the count.
+
+Behavioural where it matters: run_checkin runs for real against a stubbed POST, and
+netmon-checkin.sh and every guarded script run in bash against stub docker, sudo,
+systemctl and nmcli (the pattern of test_watchdog.py).
 """
 
 from __future__ import annotations
 
 import io
 import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
 import urllib.error
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -33,6 +45,8 @@ def state(monkeypatch, tmp_path):
 def _answer(body):
     checkin._LAST_ERROR_BODY = body
 
+
+# --- the count ----------------------------------------------------------------------
 
 def test_three_consecutive_decommissioned_answers_write_the_marker(state):
     for i in range(2):
@@ -89,102 +103,265 @@ def test_post_status_keeps_no_body_for_other_errors(monkeypatch):
     assert checkin._LAST_ERROR_BODY is None
 
 
-def test_run_checkin_exits_13_on_the_third_decommissioned_answer(monkeypatch, state):
-    from types import SimpleNamespace
+# --- run_checkin, for real ----------------------------------------------------------
 
-    monkeypatch.setattr(checkin, "get_settings", lambda: SimpleNamespace(dashboard_url="https://d.example", update_channel="stable"))
+class _PastTheHook(Exception):
+    """Raised by the first step after the decommission hook (the failed-POST path)."""
+
+
+@pytest.fixture()
+def run(monkeypatch, state):
+    monkeypatch.setattr(checkin, "get_settings", lambda: MagicMock(dashboard_url="https://d.example"))
     monkeypatch.setattr(checkin, "_current_token", lambda s: "tok")
-    for name in ("_read_applied_version", "_current_sha", "_last_update", "_last_host_action", "_main_tip", "_image_source"):
+    for name in ("_read_applied_version", "_loaded_config_version", "_watch_pending_report", "_current_sha",
+                 "_last_update", "_image_source", "_main_tip", "_last_host_action", "_egress_report",
+                 "_note_checkin_auth"):
         monkeypatch.setattr(checkin, name, lambda *a, **k: None)
     monkeypatch.setattr(checkin, "_local_net", lambda: (None, None, None))
-    monkeypatch.setattr(checkin, "_note_checkin_auth", lambda *a, **k: None)
+    monkeypatch.setattr(checkin, "_host_action_history", lambda *a, **k: [])
+    monkeypatch.setattr(checkin, "_interfaces", lambda: [])
+    monkeypatch.setattr(checkin, "_db_status", lambda *a, **k: {"ok": True})
+    monkeypatch.setattr(checkin.host_metrics_mod, "collect", lambda: {})
+    monkeypatch.setattr(checkin.liveness, "report", lambda: {})
 
-    # Driving run_checkin end to end needs every payload builder stubbed, which is
-    # fragile: drive the decision function as run_checkin calls it, three times, and
-    # pin the call site in run_checkin's source.
-    _answer({"decommissioned": True})
-    results = [checkin._note_decommission(410) for _ in range(3)]
-    assert results == [False, False, True]
-    src = (REPO_ROOT / "collector" / "src" / "collector" / "checkin.py").read_text(encoding="utf-8")
-    i = src.index("_note_checkin_auth(settings, http_status)")
-    assert "if _note_decommission(http_status):\n        return EXIT_DECOMMISSIONED" in src[i:i + 200]
+    def past(*a, **k):
+        raise _PastTheHook
 
+    monkeypatch.setattr(checkin, "_maybe_latency", past)
+    answers: list = []
 
-# --- host scripts ------------------------------------------------------------------
+    def post(url, token, body):
+        status, body_ = answers.pop(0)
+        checkin._LAST_ERROR_BODY = body_ if status == 410 else None
+        return None, status
 
-def _read(rel: str) -> str:
-    return (REPO_ROOT / rel).read_text(encoding="utf-8")
-
-
-def test_the_wrapper_stops_the_box_on_13_and_on_an_existing_marker():
-    w = _read("scripts/netmon-checkin.sh")
-    fn = w[w.index("decommission_box() {"):]
-    fn = fn[: fn.index("\n}") + 2]
-    assert '"${DC[@]}" down' in fn and "install-auto-update.sh\" --uninstall" in fn
-    assert 'elif [ "$rc" = "13" ]; then\n    decommission_box\n    exit 0' in w
-    # The marker is checked before anything else runs (before the lock and the check-in).
-    assert w.index('if [ -e "$DECOMMISSIONED_MARKER" ]; then') < w.index("flock -w 540 8")
+    monkeypatch.setattr(checkin, "_post_status", post)
+    return answers
 
 
-@pytest.mark.parametrize("script", [
-    "scripts/auto-update.sh", "scripts/host-action.sh", "scripts/netmon-watchdog.sh",
-    "scripts/weekly-deep-refresh.sh", "scripts/netmon-console-poll.sh", "scripts/netmon-wifi-survey.sh",
-    "scripts/netmon-wifi-experience.sh", "scripts/netmon-wifi-experience-tick.sh",
-])
-def test_every_scheduled_script_does_nothing_on_a_decommissioned_box(script):
-    s = _read(script)
-    guard = s.index('if [ -e "${NETMON_STATE_DIR:-/var/lib/netmon}/decommissioned" ]; then')
-    assert s.count("\n", 0, guard) < 60                       # in the preamble, before any work
-    assert "exit 0" in s[guard: guard + 300]
+def test_run_checkin_exits_13_on_the_third_decommissioned_answer(run, state):
+    gone = (410, {"error": "decommissioned", "decommissioned": True})
+    run.extend([gone, gone, gone])
+    for _ in range(2):
+        with pytest.raises(_PastTheHook):        # an ordinary failed check-in so far
+            checkin.run_checkin()
+    assert checkin.run_checkin() == checkin.EXIT_DECOMMISSIONED == 13
+    assert (state / "decommissioned").exists()
+
+
+def test_run_checkin_counts_only_consecutive_answers(run, state):
+    gone = (410, {"decommissioned": True})
+    run.extend([gone, gone, (502, None), gone, gone])
+    for _ in range(5):
+        with pytest.raises(_PastTheHook):
+            checkin.run_checkin()
+    assert not (state / "decommissioned").exists()
+
+
+def test_a_skipped_check_in_resets_the_count(monkeypatch, state):
+    (state / "decommission-count").write_text("2")
+    monkeypatch.setattr(checkin, "get_settings", lambda: MagicMock(dashboard_url="https://d.example"))
+    monkeypatch.setattr(checkin, "_current_token", lambda s: None)
+    monkeypatch.setattr(checkin, "_auto_enroll", lambda *a: None)
+    assert checkin.run_checkin() == 0
+    assert checkin._read_int_file(state / "decommission-count") == 0
+
+
+# --- the host side, in bash -----------------------------------------------------------
+
+DOCKER = r"""#!/usr/bin/env bash
+echo "docker $*" >> "$STUB_DIR/calls"
+[[ "$1" == compose ]] && shift
+case "$1" in
+  down) exit "$(cat "$STUB_DIR/down_rc" 2>/dev/null || echo 0)" ;;
+  ps)   [[ -f "$STUB_DIR/ps_rc" ]] && exit "$(cat "$STUB_DIR/ps_rc")"
+        cat "$STUB_DIR/left" 2>/dev/null; exit 0 ;;
+esac
+exit 0
+"""
+SYSTEMCTL = r"""#!/usr/bin/env bash
+if [[ "$1" == is-active ]]; then [[ "$*" == *NetworkManager* ]] && exit 0; exit 1; fi
+echo "systemctl $*" >> "$STUB_DIR/calls"
+exit 0
+"""
+NMCLI = r"""#!/usr/bin/env bash
+echo "nmcli $*" >> "$STUB_DIR/calls"
+[[ "$*" == *"con show"* ]] && printf 'netmon-wifi-district\nHome\n'
+exit 0
+"""
+SUDO = "#!/usr/bin/env bash\nwhile [[ \"${1:-}\" == -* ]]; do shift; done\nexec \"$@\"\n"
+UNINSTALL = "#!/usr/bin/env bash\necho \"uninstall $*\" >> \"$STUB_DIR/calls\"\necho removed\n"
+
+SECRET_FILES = ("enroll-token", "wifi-profiles.json", "dhcp-targets.json", "dhcp-tls-pins.json",
+                "device-config-targets.json", "device_configs.json", "device-config-redact.key")
+
+
+def _bash() -> str:
+    if sys.platform == "win32":
+        git = shutil.which("git")
+        cands = [d / "bin" / "bash.exe" for d in Path(git).parents] if git else []
+        found = next((str(c) for c in cands if c.exists()), None)
+    else:
+        found = shutil.which("bash")
+    if not found:
+        pytest.skip("bash is required")
+    return found
+
+
+@pytest.fixture()
+def box(tmp_path: Path) -> dict:
+    root = tmp_path / "repo"
+    (root / "scripts").mkdir(parents=True)
+    (root / "config").mkdir()
+    shutil.copytree(REPO_ROOT / "lib", root / "lib")
+    shutil.copy(REPO_ROOT / "scripts" / "netmon-checkin.sh", root / "scripts" / "netmon-checkin.sh")
+    stub = tmp_path / "stub"
+    bin_dir = stub / "bin"
+    bin_dir.mkdir(parents=True)
+    for name, body in (("docker", DOCKER), ("systemctl", SYSTEMCTL), ("nmcli", NMCLI), ("sudo", SUDO),
+                       ("logger", "#!/usr/bin/env bash\nexit 0\n")):
+        f = bin_dir / name
+        f.write_text(body, newline="\n")
+        f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    u = root / "scripts" / "install-auto-update.sh"
+    u.write_text(UNINSTALL, newline="\n")
+    u.chmod(u.stat().st_mode | stat.S_IEXEC)
+    st = tmp_path / "state"
+    (st / "bundles").mkdir(parents=True)
+    (st / "bundles" / "b.zip").write_text("snmp_credentials.json")
+    (st / "db-snapshots").mkdir()
+    (st / "db-snapshots" / "netmon_1.sql.gz").write_text("dump")
+    for f in SECRET_FILES:
+        (st / f).write_text("secret")
+    (st / "applied-config-version").write_text("7")
+    (st / "decommissioned").write_text("{}")
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    (etc / "netmon.env").write_text(
+        "NETMON_SNMP_COMMUNITIES=public,secret1\nNETMON_WIFI_JOIN_SECRET=psk123\n"
+        "NETMON_ENROLL_TOKEN=nms1_abc\nNETMON_BOOTSTRAP_KEY=k\nNETMON_SNMP_CREDENTIAL_OVERRIDES=x\n"
+        "NETMON_SFTP_PASSWORD=pw\nNETMON_DASHBOARD_URL=https://d.example\nNETMON_UPDATE_CHANNEL=stable\n",
+        newline="\n",
+    )
+    (etc / "snmp.yaml").write_text("communities: [public]")
+    (etc / "provisioning.env").write_text("NETMON_BOOTSTRAP_KEY=k")
+    (root / "config" / "provisioning.env").write_text("NETMON_BOOTSTRAP_KEY=k")
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
+        "STUB_DIR": str(stub),
+        "NETMON_STATE_DIR": str(st),
+        "NETMON_ETC_DIR": str(etc),
+        "NETMON_ENV_FILE": str(etc / "netmon.env"),
+        "NETMON_LOCK_DIR": str(tmp_path),
+    }
+    return {"bash": _bash(), "root": root, "stub": stub, "state": st, "etc": etc, "env": env}
+
+
+def _wrapper(box: dict) -> subprocess.CompletedProcess:
+    return subprocess.run([box["bash"], "scripts/netmon-checkin.sh"], cwd=box["root"], env=box["env"],
+                          capture_output=True, text=True, timeout=120)
+
+
+def _calls(box: dict) -> list[str]:
+    f = box["stub"] / "calls"
+    return f.read_text().splitlines() if f.exists() else []
+
+
+def test_the_stop_runs_in_order_and_wipes_everything(box):
+    p = _wrapper(box)
+    out = p.stdout + p.stderr
+    assert p.returncode == 0, out
+    calls = _calls(box)
+    i_stop = next(i for i, c in enumerate(calls) if c.startswith("systemctl stop netmon-update.timer"))
+    i_down = next(i for i, c in enumerate(calls) if "compose down -v" in c)
+    i_wifi = calls.index("nmcli con delete netmon-wifi-district")
+    i_un = calls.index("uninstall --uninstall")
+    assert i_stop < i_down < i_wifi < i_un, calls
+    assert i_un == len(calls) - 1                        # nothing after the timers go
+    assert not any("Home" in c and "delete" in c for c in calls)     # only our joins
+    for u in ("netmon-update", "netmon-deep-refresh", "netmon-watchdog", "netmon-console-poll",
+              "netmon-wifi-survey", "netmon-wifi-experience"):
+        assert any(c.startswith(f"systemctl stop {u}.timer {u}.service") for c in calls), u
+    st, etc = box["state"], box["etc"]
+    for f in SECRET_FILES:
+        assert not (st / f).exists(), f
+    assert not (st / "bundles").exists() and not (st / "db-snapshots").exists()
+    assert not (etc / "snmp.yaml").exists() and not (etc / "provisioning.env").exists()
+    assert not (box["root"] / "config" / "provisioning.env").exists()
+    env = (etc / "netmon.env").read_text()
+    for k in ("NETMON_SNMP_COMMUNITIES", "NETMON_WIFI_JOIN_SECRET", "NETMON_ENROLL_TOKEN", "NETMON_BOOTSTRAP_KEY",
+              "NETMON_SNMP_CREDENTIAL_OVERRIDES", "NETMON_SFTP_PASSWORD"):
+        assert f"{k}=\n" in env, k
+    assert "NETMON_DASHBOARD_URL=https://d.example" in env and "NETMON_UPDATE_CHANNEL=stable" in env
+    assert (st / "applied-config-version").exists()      # not a secret: left alone
+    assert (st / "decommissioned").exists()              # only a reinstall clears it
+
+
+def test_a_stack_that_will_not_go_down_keeps_the_timer(box):
+    (box["stub"] / "down_rc").write_text("1")
+    (box["stub"] / "left").write_text("abc123\n")
+    p = _wrapper(box)
+    assert p.returncode == 1, p.stdout + p.stderr
+    calls = _calls(box)
+    assert any(c.startswith("docker rm -f -v netmon-collector") for c in calls)   # tried directly
+    assert not any(c.startswith("uninstall") for c in calls)                       # retry kept
+    assert not (box["state"] / "enroll-token").exists()                            # wiped anyway
+
+
+def test_docker_not_answering_keeps_the_timer(box):
+    (box["stub"] / "ps_rc").write_text("1")
+    p = _wrapper(box)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert not any(c.startswith("uninstall") for c in _calls(box))
+
+
+GUARDED = ["scripts/auto-update.sh", "scripts/host-action.sh", "scripts/netmon-watchdog.sh",
+           "scripts/weekly-deep-refresh.sh", "scripts/netmon-console-poll.sh", "scripts/netmon-wifi-survey.sh",
+           "scripts/netmon-wifi-experience.sh", "scripts/netmon-wifi-experience-tick.sh"]
+
+
+@pytest.mark.parametrize("script", GUARDED)
+def test_every_scheduled_script_does_nothing_on_a_decommissioned_box(box, script):
+    shutil.copy(REPO_ROOT / script, box["root"] / script)
+    p = subprocess.run([box["bash"], script], cwd=box["root"], env=box["env"],
+                       capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "decommissioned" in p.stdout
+    assert _calls(box) == []
+
+
+def test_every_timer_unit_is_guarded_or_is_the_check_in():
+    for unit in sorted((REPO_ROOT / "systemd").glob("*.service.template")):
+        exec_line = next(line for line in unit.read_text().splitlines() if line.startswith("ExecStart="))
+        script = exec_line.split("${REPO_DIR}/", 1)[1].split()[0]
+        assert script in GUARDED or script == "scripts/netmon-checkin.sh", script
+
+
+def test_the_updater_abandons_on_a_decommissioned_answer():
+    s = (REPO_ROOT / "scripts" / "auto-update.sh").read_text(encoding="utf-8")
+    fn = s[s.index("post_update_checkin() {"):]
+    fn = fn[: fn.index("\n}\n")]
+    case13 = fn[fn.index("            13)"): fn.index("            10|11|12)")]
+    assert "abandon_decommissioned" in case13 and "roll_back" not in case13
+    helper = s[s.index("abandon_decommissioned() {"):]
+    helper = helper[: helper.index("\n}\n")]
+    assert "exit 0" in helper and "roll_back" not in helper
+    assert s.index("abandon_decommissioned() {") < s.index("post_update_checkin() {")
 
 
 @pytest.mark.parametrize("script", ["install.sh", "setup.sh"])
 def test_a_reinstall_clears_the_marker(script):
-    s = _read(script)
+    s = (REPO_ROOT / script).read_text(encoding="utf-8")
     assert 'rm -f "${NETMON_STATE_DIR:-/var/lib/netmon}/decommissioned"' in s
 
 
-def test_uninstall_covers_every_netmon_timer():
-    s = _read("scripts/install-auto-update.sh")
+def test_uninstall_covers_every_timer_and_ends_with_the_check_in():
+    s = (REPO_ROOT / "scripts" / "install-auto-update.sh").read_text(encoding="utf-8")
     units = s[s.index("UNITS=("): s.index(")", s.index("UNITS=("))]
-    for u in ("netmon-checkin", "netmon-console-poll", "netmon-update", "netmon-watchdog",
-              "netmon-deep-refresh", "netmon-wifi-survey", "netmon-wifi-experience"):
-        assert f'"{u}"' in units, u
-
-
-def test_the_stop_wipes_pushed_credentials_before_removing_sudo():
-    w = _read("scripts/netmon-checkin.sh")
-    fn = w[w.index("decommission_box() {"):]
-    fn = fn[: fn.index("\n}") + 2]
-    assert fn.index("wipe_pushed_secrets") < fn.index("--uninstall")       # sudo still there
-    wipe = w[w.index("wipe_pushed_secrets() {"):]
-    wipe = wipe[: wipe.index("\n}") + 2]
-    for f in ("enroll-token", "wifi-profiles.json", "dhcp-targets.json", "device-config-targets.json",
-              "device_configs.json", "device-config-redact.key", "/etc/netmon/snmp.yaml", "netmon-wifi-"):
-        assert f in wipe, f
-    assert "PASSWORD|SECRET|TOKEN|BOOTSTRAP_KEY|COMMUNITIES|CREDENTIAL" in wipe
-
-
-def test_the_env_wipe_blanks_secret_values_only(tmp_path):
-    import re
-
-    w = _read("scripts/netmon-checkin.sh")
-    expr = re.search(r"sed -i -E '([^']+)'", w).group(1)
-    env = tmp_path / "netmon.env"
-    env.write_text(
-        "NETMON_SNMP_COMMUNITIES=public,secret1\nNETMON_WIFI_JOIN_SECRET=psk123\n"
-        "NETMON_ENROLL_TOKEN=nms1_abc\nNETMON_BOOTSTRAP_KEY=k\nNETMON_SNMP_CREDENTIAL_OVERRIDES=x\n"
-        "NETMON_SFTP_PASSWORD=pw\nNETMON_DASHBOARD_URL=https://d.example\nNETMON_UPDATE_CHANNEL=stable\n"
-    )
-    # The script's sed expression, applied with Python's re: the same ERE semantics
-    # for this pattern, and re reads the \1 backreference the same way (Git-for-Windows
-    # sed loses it when pytest hands it the argument).
-    m = re.match(r"s/(.*)/(.*)/$", expr)
-    pattern, repl = m.group(1), m.group(2)
-    assert repl == r"\1="
-    env.write_text(re.sub(pattern, repl, env.read_text(), flags=re.M))
-    out = env.read_text()
-    for k in ("NETMON_SNMP_COMMUNITIES", "NETMON_WIFI_JOIN_SECRET", "NETMON_ENROLL_TOKEN", "NETMON_BOOTSTRAP_KEY",
-              "NETMON_SNMP_CREDENTIAL_OVERRIDES", "NETMON_SFTP_PASSWORD"):
-        assert f"{k}=\n" in out, k
-    assert "NETMON_DASHBOARD_URL=https://d.example" in out and "NETMON_UPDATE_CHANNEL=stable" in out
+    for t in sorted((REPO_ROOT / "systemd").glob("*.timer")):
+        assert f'"{t.stem}"' in units, t.stem
+    un = s[s.index('if [[ "${1:-}" == "--uninstall" ]]'):]
+    un = un[: un.index("exit 0")]
+    assert "ORDER+=(netmon-checkin)" in un
+    assert un.index("daemon-reload") < un.index("rm -f /etc/sudoers.d/netmon-update")

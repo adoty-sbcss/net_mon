@@ -63,48 +63,84 @@ ensure_env_readable
 
 # SEC-16: the dashboard says this box is DECOMMISSIONED (it was deleted or refused):
 # three consecutive check-ins answered 410 { decommissioned: true }, recorded by the
-# check-in as a marker file (exit 13). Stop the stack (volumes are kept) and remove
-# every NetMon timer, this one included, so nothing runs until someone reinstalls
-# (install.sh / setup.sh clear the marker). Owner decision (2026-12-08): the box also
-# WIPES what the dashboard pushed to it, so a decommissioned box left on a shelf holds
-# no district secrets.
+# check-in as a marker file (exit 13). Owner decision (2026-12-08): the box stops AND
+# wipes what it holds for the district, so a box left on a shelf holds no district
+# secrets. The stop, in order:
+#   1. every other NetMon timer and any run of it in flight is stopped (an update or
+#      a deep refresh past its own marker check would bring the stack back up);
+#   2. the stack goes down WITH its database volume (the snmp_credentials table keeps
+#      every working community in plain text), and is checked to be gone;
+#   3. the wipe: secret env values blanked, secret state files, the provisioning file
+#      (the bootstrap key), hourly bundles and database snapshots (both carry the SNMP
+#      credentials) removed, and the analysis radio's Wi-Fi joins left (both backends);
+#   4. only when 2 and 3 fully succeeded: every NetMon timer and the sudoers drop-in
+#      are removed (install-auto-update.sh --uninstall).
+# A step that fails leaves this timer in place, and the next run finishes the stop
+# (the marker check below runs first, before the lock and the check-in). A reinstall
+# (install.sh / setup.sh clear the marker) is the only way back.
 DECOMMISSIONED_MARKER="${NETMON_STATE_DIR:-/var/lib/netmon}/decommissioned"
-NETMON_ENV="${NETMON_ENV_FILE:-/etc/netmon/netmon.env}"
 STATE_DIR="${NETMON_STATE_DIR:-/var/lib/netmon}"
+ETC_DIR="${NETMON_ETC_DIR:-/etc/netmon}"
+NETMON_ENV="${NETMON_ENV_FILE:-$ETC_DIR/netmon.env}"
+DECOMMISSION_STOP_UNITS=(netmon-update netmon-deep-refresh netmon-watchdog netmon-console-poll
+                         netmon-wifi-survey netmon-wifi-experience)
 as_root() { "$@" 2>/dev/null || sudo -n "$@" 2>/dev/null; }
-# Pushed secrets: secret env values blanked (the keys stay, so a reinstall finds the
-# file it expects), secret side files removed, and NetworkManager's Wi-Fi joins
-# deleted. Runs BEFORE the timers and the sudoers drop-in are removed (it needs sudo).
 wipe_pushed_secrets() {
+    local failed=0 f
     if [ -f "$NETMON_ENV" ]; then
         as_root sed -i -E 's/^(NETMON_[A-Z0-9_]*(PASSWORD|SECRET|TOKEN|BOOTSTRAP_KEY|COMMUNITIES|CREDENTIAL[A-Z0-9_]*))=.*/\1=/' "$NETMON_ENV" \
-            || log "WARN: could not blank the secrets in $NETMON_ENV"
+            || { log "WARN: could not blank the secrets in $NETMON_ENV"; failed=1; }
     fi
-    for f in enroll-token wifi-profiles.json dhcp-targets.json dhcp-tls-pins.json \
-             device-config-targets.json device_configs.json device-config-redact.key; do
-        as_root rm -f "$STATE_DIR/$f" || log "WARN: could not remove $STATE_DIR/$f"
+    for f in "$STATE_DIR"/enroll-token "$STATE_DIR"/wifi-profiles.json "$STATE_DIR"/dhcp-targets.json \
+             "$STATE_DIR"/dhcp-tls-pins.json "$STATE_DIR"/device-config-targets.json \
+             "$STATE_DIR"/device_configs.json "$STATE_DIR"/device-config-redact.key \
+             "$ETC_DIR"/snmp.yaml "$ETC_DIR"/provisioning.env "$REPO_DIR"/config/provisioning.env \
+             ${NETMON_PROVISIONING_FILE:+"$NETMON_PROVISIONING_FILE"}; do
+        as_root rm -f "$f" || { log "WARN: could not remove $f"; failed=1; }
     done
-    as_root rm -f /etc/netmon/snmp.yaml || true
-    if command -v nmcli >/dev/null 2>&1; then
-        for c in $(nmcli -t -f NAME con show 2>/dev/null | grep '^netmon-wifi-'); do
-            as_root nmcli con delete "$c" >/dev/null || log "WARN: could not delete Wi-Fi connection $c"
-        done
+    as_root rm -rf "$STATE_DIR"/bundles "$STATE_DIR"/db-snapshots \
+        || { log "WARN: could not remove the bundles and database snapshots"; failed=1; }
+    # The analysis radio's joins, NetworkManager or networkd (lib/wifi.sh).
+    if [ -f "$REPO_DIR/lib/wifi.sh" ]; then
+        ( for _lib in common.sh paths.sh envfile.sh wifi.sh; do
+              [ -f "$REPO_DIR/lib/$_lib" ] && . "$REPO_DIR/lib/$_lib"
+          done
+          wifi_leave_all ) >/dev/null 2>&1 || { log "WARN: could not leave the Wi-Fi networks"; failed=1; }
     fi
-    log "pushed credentials wiped (SNMP, Wi-Fi, DHCP and device logins, tokens, keys)"
+    [ "$failed" -eq 0 ] && log "pushed credentials wiped (SNMP, Wi-Fi, DHCP and device logins, tokens, keys, bundles, snapshots)"
+    return "$failed"
 }
 decommission_box() {
-    log "DECOMMISSIONED by the dashboard: stopping the NetMon stack and removing its timers"
-    "${DC[@]}" down >/dev/null 2>&1 || log "WARN: docker compose down failed"
-    wipe_pushed_secrets
+    local failed=0 u left
+    log "DECOMMISSIONED by the dashboard: stopping and wiping this sensor"
+    for u in "${DECOMMISSION_STOP_UNITS[@]}"; do
+        as_root systemctl stop "$u.timer" "$u.service" >/dev/null || true
+    done
+    if ! timeout 180 "${DC[@]}" down -v --remove-orphans >/dev/null 2>&1; then
+        log "WARN: docker compose down failed; removing the containers directly"
+        as_root docker rm -f -v netmon-collector netmon-postgres netmon-checkin-oneshot >/dev/null || true
+    fi
+    if ! left="$(timeout 60 "${DC[@]}" ps -aq 2>/dev/null)"; then
+        log "WARN: docker did not answer, so the stack may still be up"
+        failed=1
+    elif [ -n "$left" ]; then
+        log "WARN: NetMon containers are still there after the stop"
+        failed=1
+    fi
+    wipe_pushed_secrets || failed=1
+    if [ "$failed" -ne 0 ]; then
+        log "the stop did not finish; this timer stays, and the next run tries again"
+        return 1
+    fi
     if [ -x "$REPO_DIR/scripts/install-auto-update.sh" ]; then
         "$REPO_DIR/scripts/install-auto-update.sh" --uninstall 2>&1 \
             | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done || true
     fi
-    log "this sensor is stopped; reinstall it to bring it back"
+    log "this sensor is stopped and wiped; reinstall it to bring it back"
 }
 if [ -e "$DECOMMISSIONED_MARKER" ]; then
-    # A stop that did not finish (a timer still fires): finish it.
-    decommission_box
+    # A stop that did not finish (this timer still fires): finish it.
+    decommission_box || exit 1
     exit 0
 fi
 
@@ -316,7 +352,7 @@ elif [ "$rc" = "12" ]; then
     fi
     exit 0
 elif [ "$rc" = "13" ]; then
-    decommission_box
+    decommission_box || exit 1
     exit 0
 elif [ "$rc" = "0" ]; then
     log "check-in ok"

@@ -2890,6 +2890,7 @@ def run_checkin() -> int:
     url = (settings.dashboard_url or DEFAULT_DASHBOARD_URL).rstrip("/")
     if not url:
         log.info("checkin skipped: no dashboard URL configured")
+        _note_decommission(None)   # SEC-16: not a decommissioned answer
         return 0
 
     token = _current_token(settings)
@@ -2898,6 +2899,7 @@ def run_checkin() -> int:
         if not token:
             log.info("checkin skipped: not enrolled (set NETMON_ENROLL_TOKEN, or "
                      "NETMON_BOOTSTRAP_KEY + identity slugs for auto-enroll)")
+            _note_decommission(None)
             return 0
 
     # REL-11: no wait for the database. The check-in is the box's line to the

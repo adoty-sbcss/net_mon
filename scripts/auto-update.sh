@@ -164,6 +164,16 @@ restore_repo_ownership() {
 on_exit() { restore_repo_ownership; record_result; }
 trap on_exit EXIT
 
+# SEC-16: a check-in this run made says the dashboard DECOMMISSIONED the box (the
+# check-in wrote the marker, exit 13). No rollback (an older release would not know
+# how to stop) and no more work: end the run here, releasing the locks, and the
+# check-in timer stops and wipes the box.
+abandon_decommissioned() {
+    log "  ${1:-post-update} check-in: this sensor was DECOMMISSIONED by its dashboard; abandoning the update"
+    RESULT_STATUS="failed"; RESULT_REASON="decommissioned by the dashboard; update abandoned"
+    exit 0
+}
+
 # Keep the retrievable log from growing without bound (best-effort).
 if [[ -f "$UPDATE_LOG" ]]; then
     log_lines="$(wc -l <"$UPDATE_LOG" 2>/dev/null || echo 0)"
@@ -615,6 +625,7 @@ post_update_checkin() {
         out="$(timeout 600 docker compose exec -T collector python -m collector checkin 2>&1 6>&- 8>&-)" || rc=$?
         case "$rc" in
             0) log "  $what check-in reached the dashboard"; return 0 ;;
+            13) abandon_decommissioned "$what" ;;
             10|11|12)
                 # All three imply a config apply the collector has already
                 # acknowledged (checkin.py), so it is recreated to load it.
