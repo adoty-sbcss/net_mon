@@ -235,16 +235,19 @@ decommission_box() {
         log "WARN: docker did not list its volumes, so the database volume may still be there"
         failed=1
     else
-        local gone=1
+        # Each name verified gone leaves the record at once: only the names still
+        # present are kept, so no deleted name waits for a NEW volume to take it.
+        local still=""
         for v in $vol_names; do
             if [[ $'\n'"$all"$'\n' == *$'\n'"$v"$'\n'* ]]; then
                 log "WARN: the NetMon database volume $v is still there"
-                failed=1; gone=0
+                failed=1; still="${still:+$still$'\n'}$v"
             fi
         done
-        if [ "$gone" -eq 1 ] && ! as_root rm -f "$vol_record"; then
-            log "WARN: could not clear $vol_record"
-            failed=1
+        if [ -z "$still" ]; then
+            as_root rm -f "$vol_record" || { log "WARN: could not clear $vol_record"; failed=1; }
+        elif ! as_root sh -c 'printf "%s\n" "$1" > "$2.tmp" && mv -f "$2.tmp" "$2"' _ "$still" "$vol_record"; then
+            log "WARN: could not update $vol_record"; failed=1
         fi
     fi
     if ! left="$(timeout 60 "${DC[@]}" ps -aq 2>/dev/null)"; then

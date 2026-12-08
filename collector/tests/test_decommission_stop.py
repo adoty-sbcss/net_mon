@@ -196,7 +196,7 @@ case "$1" in
   volume)
     case "$2" in
       ls) cat "$STUB_DIR/volume" 2>/dev/null; exit 0 ;;
-      rm) [[ -f "$STUB_DIR/volume_sticks" ]] || _vrm "${!#}"; exit 0 ;;
+      rm) [[ -f "$STUB_DIR/volume_sticks" || "$(cat "$STUB_DIR/keep" 2>/dev/null)" == "${!#}" ]] || _vrm "${!#}"; exit 0 ;;
     esac ;;
 esac
 exit 0
@@ -567,3 +567,16 @@ def test_the_record_is_cleared_after_a_finished_stop(box):
 def test_reinstall_clears_the_volume_record_too():
     for f in ("install.sh", "setup.sh"):
         assert "decommission-volume" in (REPO_ROOT / f).read_text()
+
+
+def test_a_partial_removal_keeps_only_the_survivor_recorded(box):
+    # The mounted volume goes, the compose-named one is held by another container:
+    # only the survivor stays recorded for the retry.
+    (box["stub"] / "volume").write_text("restored-db\nrepo_postgres-data\n", newline="\n")
+    (box["stub"] / "mount").write_text("restored-db\n", newline="\n")
+    (box["stub"] / "down_rc").write_text("1")
+    (box["stub"] / "keep").write_text("repo_postgres-data")
+    p = _wrapper(box)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert _volumes(box) == ["repo_postgres-data"]
+    assert (box["state"] / "decommission-volume").read_text().split() == ["repo_postgres-data"]
