@@ -36,13 +36,12 @@ from pathlib import Path
 
 import structlog
 
-from . import __version__
+from . import __version__, liveness
 from . import egress as egress_mod
 from . import host_metrics as host_metrics_mod
 from . import uploader as uploader_mod
 from .config import get_settings
 from .db import list_scan_runs
-from . import liveness
 from .logging_setup import audit
 
 log = structlog.get_logger(__name__)
@@ -281,7 +280,7 @@ def _db_status(attempts: int = 3, deadline_sec: float = 8.0) -> dict:
     t.join(deadline_sec)
     if box.get("ok"):
         return {"ok": True}
-    last = box.get("err") if "err" in box else f"no answer within {int(deadline_sec)}s (timeout)"
+    last = str(box["err"]) if "err" in box else f"no answer within {int(deadline_sec)}s (timeout)"
     low = last.lower()
     kind = (
         "connection refused" if "refused" in low

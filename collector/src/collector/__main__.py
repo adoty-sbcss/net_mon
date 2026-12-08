@@ -5,8 +5,7 @@ import sys
 import click
 import structlog
 
-from . import liveness
-from . import __version__
+from . import __version__, liveness
 from . import migrations as migrations_mod
 from . import selftest as selftest_mod
 from . import uploader as uploader_mod
