@@ -10,6 +10,6 @@ User=${USER}
 Group=${USER}
 WorkingDirectory=${REPO_DIR}
 ExecStart=${REPO_DIR}/scripts/netmon-watchdog.sh
-TimeoutStartSec=600
+TimeoutStartSec=900
 # Inherit a sane PATH so docker/psql/find/etc resolve under systemd.
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin

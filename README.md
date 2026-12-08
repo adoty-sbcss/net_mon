@@ -245,13 +245,13 @@ NetMon installs seven systemd timers. Two keep the box current and durable:
 | Timer | Cadence | What it does |
 |---|---|---|
 | `netmon-update` | nightly ~03:00 | Fetches this repository's `main`, resets the checkout to it, pulls the matching prebuilt collector image and recreates the containers. **Pre-update**: `pg_dump` snapshot + records the running commit. **Post-update**: 2-min healthcheck → auto-rollback to that commit if it fails. |
-| `netmon-watchdog` | every 15 min | Prunes bundles + logs >7 days; emergency cleanup if disk >85%; restarts collector if no upload in 6h; restarts postgres if unreachable >5min. |
+| `netmon-watchdog` | every 15 min | Prunes bundles + logs >7 days; emergency cleanup if disk >85%; restarts the collector ONCE per upload stall (no upload in 6h); restarts postgres only after it has been unreachable for 5 min; both skipped while an update or rollback runs. |
 
 The others connect the box to its dashboard and run scheduled measurements:
 
 | Timer | Cadence | What it does |
 |---|---|---|
-| `netmon-checkin` | every 3 min | Outbound check-in: health report, configuration pull, queued commands, latency probes. |
+| `netmon-checkin` | every 3 min | Outbound check-in: health report, configuration pull, queued commands, latency probes. Works with the database down (it reports it) and with the collector down (it checks in from a one-off container and reports that). |
 | `netmon-console-poll` | every 30 s | Starts a remote-console session or host action the dashboard has requested. |
 | `netmon-deep-refresh` | weekly, Sun 04:00 | Changes no code: pulls and applies the current Postgres image, runs the health check and prunes old collector images. Rebuilds the collector only on a box with `NETMON_ALLOW_LOCAL_BUILD=1`. Logs to `/var/log/netmon/auto-update.log`. |
 | `netmon-wifi-survey` | every 15 min | Wi-Fi scan of visible networks (no-op without a radio). |

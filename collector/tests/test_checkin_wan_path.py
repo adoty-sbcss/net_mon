@@ -73,7 +73,7 @@ def _harness(monkeypatch, tmp_path, *, status, settings=None):
     monkeypatch.setattr(checkin, "RESULT_SPOOL_DIR", tmp_path / "spool")
     monkeypatch.setattr(checkin, "get_settings", lambda: settings or _settings())
     monkeypatch.setattr(checkin, "_current_token", lambda _s: "tok")
-    monkeypatch.setattr(checkin, "wait_for_db", lambda *a, **k: None)
+    monkeypatch.setattr(checkin, "_db_status", lambda *a, **k: {"ok": True})
     monkeypatch.setattr(checkin, "_read_applied_version", lambda: 7)
     monkeypatch.setattr(checkin, "_local_net", lambda: ("10.8.2.100", "eth0", None))
     monkeypatch.setattr(checkin, "_current_sha", lambda: "abc123")

@@ -36,12 +36,12 @@ from pathlib import Path
 
 import structlog
 
-from . import __version__
+from . import __version__, liveness
 from . import egress as egress_mod
 from . import host_metrics as host_metrics_mod
 from . import uploader as uploader_mod
 from .config import get_settings
-from .db import list_scan_runs, wait_for_db
+from .db import list_scan_runs
 from .logging_setup import audit
 
 log = structlog.get_logger(__name__)
@@ -220,6 +220,76 @@ def _drain_result_spool(url: str, token: str | None) -> None:
                 return
             budget -= 1
         spooled.unlink(missing_ok=True)
+
+
+def _oneshot() -> bool:
+    """REL-11: this check-in runs in a one-off container because the long-running
+    collector is not running (scripts/netmon-checkin.sh). Nothing it spawns would
+    outlive it, and its env is the current netmon.env, not what a collector loaded."""
+    return os.environ.get("NETMON_CHECKIN_ONESHOT") == "1"
+
+
+def _loaded_config_version(applied_before: int | None) -> int | None:
+    """REL-11: the config version the RUNNING collector loaded. _apply_config writes
+    NETMON_CONFIG_VERSION into netmon.env, and compose injects env only at container
+    create, so an exec'd check-in's own env is exactly what the collector was
+    created with. Before the first push that carries it, fall back to the applied
+    version read before this check-in applied anything. None from a one-off check-in
+    (no collector is running; the dashboard keeps the last reported value)."""
+    if _oneshot():
+        return None
+    raw = os.environ.get("NETMON_CONFIG_VERSION", "").strip()
+    if raw.isdigit():
+        return int(raw)
+    return applied_before
+
+
+def _db_status(attempts: int = 3, deadline_sec: float = 8.0) -> dict:
+    """REL-11: can the collector reach its database? A few quick tries, so a
+    postgres that is restarting does not read as down. The error is classified and
+    short: the dashboard renders it. The WHOLE probe is bounded by `deadline_sec`:
+    connect_timeout covers only connecting, and a backend that accepts the login
+    and then stalls must not hold up the check-in that reports it (review), so the
+    probe runs in a daemon thread and a stall reads as a timeout."""
+    import threading
+    import time
+
+    import psycopg
+
+    settings = get_settings()
+    box: dict = {}
+
+    def probe() -> None:
+        last = ""
+        for i in range(attempts):
+            try:
+                with psycopg.connect(settings.dsn, connect_timeout=2,
+                                     options="-c statement_timeout=2000") as conn:
+                    with conn.cursor() as cur:
+                        cur.execute("SELECT 1")
+                box["ok"] = True
+                return
+            except Exception as exc:  # noqa: BLE001
+                last = str(exc)
+                if i + 1 < attempts:
+                    time.sleep(1)
+        box["err"] = last
+
+    t = threading.Thread(target=probe, name="db-status", daemon=True)
+    t.start()
+    t.join(deadline_sec)
+    if box.get("ok"):
+        return {"ok": True}
+    last = str(box["err"]) if "err" in box else f"no answer within {int(deadline_sec)}s (timeout)"
+    low = last.lower()
+    kind = (
+        "connection refused" if "refused" in low
+        else "timeout" if "timeout" in low or "timed out" in low
+        else "authentication failed" if "authentication" in low or "password" in low
+        else "starting up" if "starting up" in low or "recovery" in low
+        else "unreachable"
+    )
+    return {"ok": False, "error": kind, "detail": last[:120]}
 
 
 def _read_applied_version() -> int | None:
@@ -558,9 +628,12 @@ def _validate_desired_config(data: dict) -> None:
             raise ValueError("capture_seconds must be less than the rescan_interval")
 
 
-def _apply_config(data: dict) -> None:
+def _apply_config(data: dict, version: int | None = None) -> None:
     _validate_desired_config(data)
     mapping: dict[str, str] = {}
+    # REL-11: the collector created from this env reports this version as loaded.
+    if isinstance(version, int):
+        mapping["NETMON_CONFIG_VERSION"] = str(version)
     if "snmp_communities" in data:
         mapping["NETMON_SNMP_COMMUNITIES"] = str(data.get("snmp_communities") or "")
     if "snmp_credential_overrides" in data:
@@ -2407,6 +2480,10 @@ def _spawn_wan_path(reason: str) -> bool:
     import subprocess
     import sys
 
+    if _oneshot():
+        # REL-11: a one-off check-in container dies with this process, child and all.
+        log.info("wan-path capture not spawned: the collector is not running", reason=reason)
+        return False
     # `reason` is one of our own literals below, never operator input; the argv is
     # otherwise fixed, so this adds no injection surface.
     try:
@@ -2692,7 +2769,7 @@ def run_console_poll() -> int:
     resp = _post(f"{url}/api/sensor/console-poll", token, {})
     if resp is None:
         return 0
-    applied = _read_applied_version()
+    loaded = _loaded_config_version(_read_applied_version())
     for cmd in resp.get("commands") or []:
         cid = cmd.get("id")
         name = cmd.get("command")
@@ -2704,7 +2781,7 @@ def run_console_poll() -> int:
             url,
             token,
             "/api/sensor/result",
-            {"commandId": cid, "status": status, "result": result, "configVersion": applied},
+            {"commandId": cid, "status": status, "result": result, "configVersion": loaded},
         )
     return 0
 
@@ -2774,8 +2851,11 @@ def run_checkin() -> int:
                      "NETMON_BOOTSTRAP_KEY + identity slugs for auto-enroll)")
             return 0
 
-    wait_for_db()
+    # REL-11: no wait for the database. The check-in is the box's line to the
+    # dashboard, and it must work when the data side is broken; it reports the
+    # database's state instead (hostMetrics.db).
     applied = _read_applied_version()
+    loaded = _loaded_config_version(applied)
     local_ip, iface, cidr = _local_net()
     # NOTIF-8: what the watch cycles since the last successful check-in saw (edges +
     # the latest summary). Cleared only after the dashboard took this POST.
@@ -2785,7 +2865,9 @@ def run_checkin() -> int:
         token,
         {
             "agentVersion": __version__,
-            "configVersion": applied,
+            # REL-11: what the running collector loaded (None from a one-off).
+            "configVersion": loaded,
+            "appliedConfigVersion": applied,
             # Release-channel telemetry for the dashboard rollout view.
             "commitSha": _current_sha(),
             "updateChannel": settings.update_channel,
@@ -2806,7 +2888,15 @@ def run_checkin() -> int:
             "interfaces": _interfaces(),
             # Sensor self-health (CPU/RAM/disk/OS/uptime) for the dashboard's
             # per-box health view + heartbeat. Best-effort: {} if collection fails.
-            "hostMetrics": host_metrics_mod.collect(),
+            # REL-11: plus the box's own vitals, so a check-in alone is not read as
+            # health: is the collector running, can it reach its database, and when
+            # did it last tick and last complete a scan (ages on the box's clock).
+            "hostMetrics": {
+                **(host_metrics_mod.collect() or {}),
+                "collector": {"running": not _oneshot()},
+                "db": _db_status(),
+                "scan": liveness.report(),
+            },
             # PUB-21: the public address this box reaches the internet from
             # (cached, re-measured at most every 15 min — see egress.py). The
             # dashboard keys its external-exposure lookup on it and logs every
@@ -2897,7 +2987,7 @@ def run_checkin() -> int:
             # the whole check-in — command dispatch and reporting must still run.
             # Leave applied-version unbumped so the next check-in retries.
             try:
-                _apply_config(cfg.get("data") or {})
+                _apply_config(cfg.get("data") or {}, version)
                 _write_applied_version(version)
                 applied = version
                 config_changed = True
@@ -2933,7 +3023,10 @@ def run_checkin() -> int:
                 "fromVersion": __version__,
             }
         elif name == "open-console":
-            status, result = _spawn_console_session(cmd.get("args") or {})
+            if _oneshot():
+                status, result = "failed", {"error": "the collector is not running, so no console can be opened"}
+            else:
+                status, result = _spawn_console_session(cmd.get("args") or {})
         else:
             status, result = _run_command(str(name))
         audit("dashboard_command_ran", id=cid, command=name, status=status)
@@ -2941,7 +3034,7 @@ def run_checkin() -> int:
             url,
             token,
             "/api/sensor/result",
-            {"commandId": cid, "status": status, "result": result, "configVersion": applied},
+            {"commandId": cid, "status": status, "result": result, "configVersion": loaded},
         )
 
     # Redeliver any perf results that failed to POST on an earlier cycle (e.g. a

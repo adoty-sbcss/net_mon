@@ -171,7 +171,7 @@ def test_the_effective_window_is_reported_back(monkeypatch, tmp_path):
     for name, stub in [
         ("get_settings", lambda: settings),
         ("_current_token", lambda _s: "tok"),
-        ("wait_for_db", lambda *a, **k: None),
+        ("_db_status", lambda *a, **k: {"ok": True}),
         ("_read_applied_version", lambda: 7),
         ("_local_net", lambda: ("10.8.2.100", "eth0", "10.8.2.0/24")),
         ("_current_sha", lambda: "abc123"),
