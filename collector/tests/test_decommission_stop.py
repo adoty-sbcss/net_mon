@@ -181,9 +181,13 @@ case "$1" in
   inspect)
         [[ -f "$STUB_DIR/mount" ]] || exit 1
         [[ "$*" == *Mounts* ]] && cat "$STUB_DIR/mount"
-        [[ "$*" == *compose.project* ]] && echo repo
         exit 0 ;;
-  ps)   [[ -f "$STUB_DIR/ps_rc" ]] && exit "$(cat "$STUB_DIR/ps_rc")"
+  ps)   if [[ "$*" == *netmon-postgres* ]]; then
+          [[ -f "$STUB_DIR/ps_pg_rc" ]] && exit "$(cat "$STUB_DIR/ps_pg_rc")"
+          [[ -f "$STUB_DIR/mount" ]] && echo pgid
+          exit 0
+        fi
+        [[ -f "$STUB_DIR/ps_rc" ]] && exit "$(cat "$STUB_DIR/ps_rc")"
         cat "$STUB_DIR/left" 2>/dev/null; exit 0 ;;
   volume)
     case "$2" in
@@ -505,3 +509,32 @@ def test_a_running_supplicant_keeps_the_timer(box):
     p = _wrapper(box)
     assert p.returncode == 1, p.stdout + p.stderr
     assert "wpa_supplicant is still running" in p.stdout
+
+
+def test_docker_not_saying_which_volume_stops_before_the_teardown(box):
+    (box["stub"] / "ps_pg_rc").write_text("1")
+    p = _wrapper(box)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "not stopping yet" in p.stdout
+    calls = _calls(box)
+    assert not any(" down " in c or c.startswith("docker rm") for c in calls), calls
+
+
+def test_no_evidence_and_a_failed_down_keeps_the_timer(box):
+    (box["stub"] / "mount").unlink()                  # no netmon-postgres container
+    (box["stub"] / "down_rc").write_text("1")
+    p = _wrapper(box)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "database volume is unknown" in p.stdout
+    assert _volumes(box) == ["repo_postgres-data", "other_postgres-data"]   # nothing guessed
+
+
+def test_the_record_is_cleared_after_a_finished_stop(box):
+    p = _wrapper(box)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert not (box["state"] / "decommission-volume").exists()
+
+
+def test_reinstall_clears_the_volume_record_too():
+    for f in ("install.sh", "setup.sh"):
+        assert "decommission-volume" in (REPO_ROOT / f).read_text()

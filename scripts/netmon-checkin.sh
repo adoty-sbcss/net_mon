@@ -103,7 +103,7 @@ wipe_pushed_secrets() {
     # else). A state dir that is not there has nothing to clear.
     local sd=""
     case "$STATE_DIR" in
-        /?*) if [ -d "$STATE_DIR" ]; then
+        /?*) if as_root test -d "$STATE_DIR"; then
                  sd="$(as_root realpath -e -- "$STATE_DIR")" || sd=""
                  case "$sd" in
                      /?*) as_root rm -rf "$sd"/bundles "$sd"/db-snapshots \
@@ -128,8 +128,15 @@ wipe_pushed_secrets() {
     # Output is captured, never piped into grep -q (under pipefail an early grep exit
     # would turn a leftover into a miss).
     local wifi_left="" rc d glob
-    if command -v nmcli >/dev/null 2>&1 \
-        && [ "$(nmcli -t -f RUNNING general 2>/dev/null || true)" = running ]; then
+    local nm_state="" nm_rc=0
+    if command -v nmcli >/dev/null 2>&1; then
+        nm_state="$(nmcli -t -f RUNNING general 2>/dev/null)" || nm_rc=$?
+        # nmcli exits 8 when NetworkManager is not running: nothing is loaded in it.
+        if [ "$nm_rc" -ne 0 ] && [ "$nm_rc" -ne 8 ]; then
+            log "WARN: could not ask NetworkManager whether it is running"; failed=1
+        fi
+    fi
+    if [ "$nm_rc" -eq 0 ] && [ "$nm_state" = running ]; then
         if ! wifi_left="$(nmcli -t -f NAME con show 2>/dev/null)"; then
             log "WARN: could not list the NetworkManager connections"; failed=1
         elif [[ $'\n'"$wifi_left" == *$'\n'netmon-wifi-* ]]; then
@@ -140,7 +147,7 @@ wipe_pushed_secrets() {
              "${NETMON_WPA_RUN_DIR:-/run/netmon-wifi}|netmon-wifi-*.conf" \
              "${NETMON_NETWORKD_RUN_DIR:-/run/systemd/network}|05-netmon-wifi-*.network"; do
         glob="${d##*|}"; d="${d%|*}"
-        [ -d "$d" ] || continue
+        as_root test -d "$d" || continue
         if ! wifi_left="$(as_root find "$d" -maxdepth 1 -name "$glob" -print)"; then
             log "WARN: could not look for netmon-wifi files in $d"; failed=1
         elif [ -n "$wifi_left" ]; then
@@ -158,38 +165,58 @@ wipe_pushed_secrets() {
     [ "$failed" -eq 0 ] && log "pushed credentials wiped (SNMP, Wi-Fi, DHCP and device logins, tokens, keys, bundles, snapshots)"
     return "$failed"
 }
-# The database volume's exact names, one per line: what netmon-postgres mounts at
-# the data dir, the name its compose project gives it, and the default project's.
-# Never a label search: com.docker.compose.volume holds only the key, so it also
-# matches another compose project's postgres-data (Codex SEC16-09).
-db_volume_names() {
-    local proj
-    as_root docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' netmon-postgres || true
-    proj="$(as_root docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' netmon-postgres || true)"
-    [ -n "$proj" ] && echo "${proj}_postgres-data"
-    proj="$(printf '%s' "${COMPOSE_PROJECT_NAME:-$(basename "$REPO_DIR")}" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9_-')"
-    [ -n "$proj" ] && echo "${proj}_postgres-data"
-    return 0
+# The database volume, by ownership evidence only: the name netmon-postgres mounts
+# at its data dir. No label search (com.docker.compose.volume holds only the key, so
+# it matches other projects' postgres-data) and no guessed project names (Codex
+# SEC16-09). Prints the name (or nothing: no such container); fails when docker
+# could not answer, so an unknown is never mistaken for "no volume".
+db_volume_from_container() {
+    local id
+    id="$(as_root docker ps -aq --filter 'name=^netmon-postgres$')" || return 1
+    [ -n "$id" ] || return 0
+    as_root docker inspect -f '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$id"
 }
 decommission_box() {
-    local failed=0 u left v all vol_names vol_record="$STATE_DIR/decommission-volumes"
+    local failed=0 u left v all mounted recorded="" vol_names vol_record="$STATE_DIR/decommission-volume"
     log "DECOMMISSIONED by the dashboard: stopping and wiping this sensor"
     for u in "${DECOMMISSION_STOP_UNITS[@]}"; do
         as_root systemctl stop "$u.timer" "$u.service" >/dev/null || true
     done
     # Before the teardown, while netmon-postgres can still say what it mounts. The
-    # names are recorded, so a retry after the container is gone still knows them.
-    vol_names="$(as_root cat "$vol_record" || true)"
-    vol_names="$(printf '%s\n%s\n' "$vol_names" "$(db_volume_names)" | sed '/^$/d' | sort -u)"
-    if [ -n "$vol_names" ]; then
-        printf '%s\n' "$vol_names" | as_root tee "$vol_record" >/dev/null || true
+    # name is recorded (and read back) first, so a retry after the container is gone
+    # still knows it; a failure here stops before anything is torn down.
+    if ! mounted="$(db_volume_from_container)"; then
+        log "WARN: docker could not say which volume holds the database; not stopping yet"
+        log "the stop did not finish; this timer stays, and the next run tries again"
+        return 1
     fi
+    if as_root test -e "$vol_record"; then
+        recorded="$(as_root cat "$vol_record")" || {
+            log "WARN: could not read $vol_record"; log "the stop did not finish; this timer stays, and the next run tries again"; return 1; }
+    fi
+    vol_names="$(printf '%s\n%s\n' "$recorded" "$mounted" | sed '/^$/d' | sort -u)"
+    if [ -n "$vol_names" ] && [ "$vol_names" != "$recorded" ]; then
+        if ! as_root sh -c 'printf "%s\n" "$1" > "$2.tmp" && mv -f "$2.tmp" "$2"' _ "$vol_names" "$vol_record" \
+            || [ "$(as_root cat "$vol_record")" != "$vol_names" ]; then
+            log "WARN: could not record the database volume in $vol_record; not stopping yet"
+            log "the stop did not finish; this timer stays, and the next run tries again"
+            return 1
+        fi
+    fi
+    local down_ok=1
     if ! timeout 180 "${DC[@]}" down -v --remove-orphans >/dev/null 2>&1; then
+        down_ok=0
         log "WARN: docker compose down failed; removing the containers directly"
         as_root docker rm -f -v netmon-collector netmon-postgres netmon-checkin-oneshot >/dev/null || true
     fi
     # The database volume (the snmp_credentials table) must be gone: `docker rm -v`
     # keeps NAMED volumes, and a down that timed out may not have reached it.
+    # Without the container and without a record, only compose's own down -v knows
+    # the volume; when that down failed, the next run tries again.
+    if [ -z "$vol_names" ] && [ "$down_ok" -ne 1 ]; then
+        log "WARN: the database volume is unknown and docker compose down failed"
+        failed=1
+    fi
     for v in $vol_names; do
         as_root docker volume rm -f "$v" >/dev/null || true
     done
@@ -220,6 +247,7 @@ decommission_box() {
         "$REPO_DIR/scripts/install-auto-update.sh" --uninstall 2>&1 \
             | while IFS= read -r ln; do [ -n "$ln" ] && log "  $ln"; done || true
     fi
+    as_root rm -f "$vol_record" || true
     log "this sensor is stopped and wiped; reinstall it to bring it back"
 }
 if [ -e "$DECOMMISSIONED_MARKER" ]; then
