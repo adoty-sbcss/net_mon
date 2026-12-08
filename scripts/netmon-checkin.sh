@@ -98,8 +98,13 @@ wipe_pushed_secrets() {
              ${NETMON_PROVISIONING_FILE:+"$NETMON_PROVISIONING_FILE"}; do
         as_root rm -f "$f" || { log "WARN: could not remove $f"; failed=1; }
     done
-    as_root rm -rf "$STATE_DIR"/bundles "$STATE_DIR"/db-snapshots \
-        || { log "WARN: could not remove the bundles and database snapshots"; failed=1; }
+    # A recursive delete only under an absolute state dir that is not / (an odd
+    # NETMON_STATE_DIR override must not aim it anywhere else).
+    case "$STATE_DIR" in
+        /?*) as_root rm -rf "$STATE_DIR"/bundles "$STATE_DIR"/db-snapshots \
+                 || { log "WARN: could not remove the bundles and database snapshots"; failed=1; } ;;
+        *) log "WARN: refusing to clear bundles under the state dir '$STATE_DIR'"; failed=1 ;;
+    esac
     # The analysis radio's joins, NetworkManager or networkd (lib/wifi.sh).
     if [ -f "$REPO_DIR/lib/wifi.sh" ]; then
         ( for _lib in common.sh paths.sh envfile.sh wifi.sh; do
@@ -107,11 +112,27 @@ wipe_pushed_secrets() {
           done
           wifi_leave_all ) >/dev/null 2>&1 || { log "WARN: could not leave the Wi-Fi networks"; failed=1; }
     fi
+    # wifi_leave_all is best-effort by design (it ignores failures), so check the
+    # result: no netmon-wifi-* connection, keyfile or supplicant config is left.
+    # Output is captured, not piped into grep -q: under pipefail an early-exiting grep
+    # (or ls failing on one empty glob) would fail the pipeline and hide a leftover.
+    local wifi_left=""
+    if command -v nmcli >/dev/null 2>&1; then
+        wifi_left="$(nmcli -t -f NAME con show 2>/dev/null || true)"
+    fi
+    if [[ $'\n'"$wifi_left" == *$'\n'netmon-wifi-* ]]; then
+        log "WARN: a netmon-wifi NetworkManager connection is still there"; failed=1
+    fi
+    wifi_left="$(as_root sh -c "ls -d '${NETMON_NM_KEYFILE_DIR:-/etc/NetworkManager/system-connections}'/netmon-wifi-*.nmconnection \
+            '${NETMON_WPA_RUN_DIR:-/run/netmon-wifi}'/netmon-wifi-*.conf 2>/dev/null" || true)"
+    if [ -n "$wifi_left" ]; then
+        log "WARN: a netmon-wifi keyfile or supplicant config is still there"; failed=1
+    fi
     [ "$failed" -eq 0 ] && log "pushed credentials wiped (SNMP, Wi-Fi, DHCP and device logins, tokens, keys, bundles, snapshots)"
     return "$failed"
 }
 decommission_box() {
-    local failed=0 u left
+    local failed=0 u left vols v
     log "DECOMMISSIONED by the dashboard: stopping and wiping this sensor"
     for u in "${DECOMMISSION_STOP_UNITS[@]}"; do
         as_root systemctl stop "$u.timer" "$u.service" >/dev/null || true
@@ -119,6 +140,18 @@ decommission_box() {
     if ! timeout 180 "${DC[@]}" down -v --remove-orphans >/dev/null 2>&1; then
         log "WARN: docker compose down failed; removing the containers directly"
         as_root docker rm -f -v netmon-collector netmon-postgres netmon-checkin-oneshot >/dev/null || true
+    fi
+    # The database volume (the snmp_credentials table) must be gone: `docker rm -v`
+    # keeps NAMED volumes, and a down that timed out may not have reached it.
+    for v in $(as_root docker volume ls -q --filter label=com.docker.compose.volume=postgres-data); do
+        as_root docker volume rm -f "$v" >/dev/null || true
+    done
+    if ! vols="$(as_root docker volume ls -q --filter label=com.docker.compose.volume=postgres-data)"; then
+        log "WARN: docker did not list its volumes, so the database volume may still be there"
+        failed=1
+    elif [ -n "$vols" ]; then
+        log "WARN: the NetMon database volume is still there ($vols)"
+        failed=1
     fi
     if ! left="$(timeout 60 "${DC[@]}" ps -aq 2>/dev/null)"; then
         log "WARN: docker did not answer, so the stack may still be up"

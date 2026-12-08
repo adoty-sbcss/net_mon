@@ -173,9 +173,16 @@ DOCKER = r"""#!/usr/bin/env bash
 echo "docker $*" >> "$STUB_DIR/calls"
 [[ "$1" == compose ]] && shift
 case "$1" in
-  down) exit "$(cat "$STUB_DIR/down_rc" 2>/dev/null || echo 0)" ;;
+  down) rc="$(cat "$STUB_DIR/down_rc" 2>/dev/null || echo 0)"
+        [[ "$rc" == 0 && "$*" == *" -v"* ]] && rm -f "$STUB_DIR/volume"
+        exit "$rc" ;;
   ps)   [[ -f "$STUB_DIR/ps_rc" ]] && exit "$(cat "$STUB_DIR/ps_rc")"
         cat "$STUB_DIR/left" 2>/dev/null; exit 0 ;;
+  volume)
+    case "$2" in
+      ls) cat "$STUB_DIR/volume" 2>/dev/null; exit 0 ;;
+      rm) [[ -f "$STUB_DIR/volume_sticks" ]] || rm -f "$STUB_DIR/volume"; exit 0 ;;
+    esac ;;
 esac
 exit 0
 """
@@ -186,10 +193,19 @@ exit 0
 """
 NMCLI = r"""#!/usr/bin/env bash
 echo "nmcli $*" >> "$STUB_DIR/calls"
-[[ "$*" == *"con show"* ]] && printf 'netmon-wifi-district\nHome\n'
+if [[ "$*" == *"con show"* ]]; then
+  [[ -f "$STUB_DIR/wifi_gone" ]] || printf 'netmon-wifi-district\n'
+  printf 'Home\n'
+fi
+[[ "$*" == *"con delete netmon-wifi-district"* && ! -f "$STUB_DIR/wifi_sticks" ]] && touch "$STUB_DIR/wifi_gone"
 exit 0
 """
-SUDO = "#!/usr/bin/env bash\nwhile [[ \"${1:-}\" == -* ]]; do shift; done\nexec \"$@\"\n"
+SUDO = r"""#!/usr/bin/env bash
+while [[ "${1:-}" == -* ]]; do shift; done
+# rm_sticks: a Wi-Fi file that root cannot remove (the cleanup must notice).
+[[ -f "$STUB_DIR/rm_sticks" && "$1" == rm && "$*" == *netmon-wifi-* ]] && exit 0
+exec "$@"
+"""
 UNINSTALL = "#!/usr/bin/env bash\necho \"uninstall $*\" >> \"$STUB_DIR/calls\"\necho removed\n"
 
 SECRET_FILES = ("enroll-token", "wifi-profiles.json", "dhcp-targets.json", "dhcp-tls-pins.json",
@@ -208,6 +224,14 @@ def _bash() -> str:
     return found
 
 
+def _posix(p: Path) -> str:
+    """The script only clears an absolute /... state dir; Git bash spells C:\\x as /c/x."""
+    s = str(p)
+    if sys.platform == "win32" and len(s) > 2 and s[1] == ":":
+        return "/" + s[0].lower() + s[2:].replace("\\", "/")
+    return s
+
+
 @pytest.fixture()
 def box(tmp_path: Path) -> dict:
     root = tmp_path / "repo"
@@ -223,6 +247,7 @@ def box(tmp_path: Path) -> dict:
         f = bin_dir / name
         f.write_text(body, newline="\n")
         f.chmod(f.stat().st_mode | stat.S_IEXEC)
+    (stub / "volume").write_text("netmon_postgres-data\n")
     u = root / "scripts" / "install-auto-update.sh"
     u.write_text(UNINSTALL, newline="\n")
     u.chmod(u.stat().st_mode | stat.S_IEXEC)
@@ -250,10 +275,12 @@ def box(tmp_path: Path) -> dict:
         **os.environ,
         "PATH": f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
         "STUB_DIR": str(stub),
-        "NETMON_STATE_DIR": str(st),
+        "NETMON_STATE_DIR": _posix(st),
         "NETMON_ETC_DIR": str(etc),
         "NETMON_ENV_FILE": str(etc / "netmon.env"),
         "NETMON_LOCK_DIR": str(tmp_path),
+        "NETMON_NM_KEYFILE_DIR": _posix(tmp_path / "nm"),
+        "NETMON_WPA_RUN_DIR": _posix(tmp_path / "wpa"),
     }
     return {"bash": _bash(), "root": root, "stub": stub, "state": st, "etc": etc, "env": env}
 
@@ -294,6 +321,7 @@ def test_the_stop_runs_in_order_and_wipes_everything(box):
               "NETMON_SNMP_CREDENTIAL_OVERRIDES", "NETMON_SFTP_PASSWORD"):
         assert f"{k}=\n" in env, k
     assert "NETMON_DASHBOARD_URL=https://d.example" in env and "NETMON_UPDATE_CHANNEL=stable" in env
+    assert not (box["stub"] / "volume").exists()          # the database volume went with down -v
     assert (st / "applied-config-version").exists()      # not a secret: left alone
     assert (st / "decommissioned").exists()              # only a reinstall clears it
 
@@ -365,3 +393,53 @@ def test_uninstall_covers_every_timer_and_ends_with_the_check_in():
     un = un[: un.index("exit 0")]
     assert "ORDER+=(netmon-checkin)" in un
     assert un.index("daemon-reload") < un.index("rm -f /etc/sudoers.d/netmon-update")
+
+
+def test_a_failed_down_still_removes_the_database_volume(box):
+    # The down times out before the volume; the containers go by hand, and the named
+    # volume, which `docker rm -v` keeps, is removed explicitly.
+    (box["stub"] / "down_rc").write_text("124")
+    p = _wrapper(box)
+    assert p.returncode == 0, p.stdout + p.stderr
+    calls = _calls(box)
+    assert any(c.startswith("docker volume rm -f netmon_postgres-data") for c in calls), calls
+    assert not (box["stub"] / "volume").exists()
+
+
+def test_a_database_volume_that_survives_keeps_the_timer(box):
+    (box["stub"] / "down_rc").write_text("1")
+    (box["stub"] / "volume_sticks").write_text("")
+    p = _wrapper(box)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "database volume is still there" in p.stdout
+    assert not any(c.startswith("uninstall") for c in _calls(box))
+
+
+def test_a_wifi_join_that_survives_keeps_the_timer(box):
+    (box["stub"] / "wifi_sticks").write_text("")
+    p = _wrapper(box)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "netmon-wifi NetworkManager connection is still there" in p.stdout
+    assert not any(c.startswith("uninstall") for c in _calls(box))
+
+
+def test_a_leftover_supplicant_config_keeps_the_timer(box, tmp_path):
+    (tmp_path / "wpa").mkdir()
+    (tmp_path / "wpa" / "netmon-wifi-district.conf").write_text("psk=secret")
+    (box["stub"] / "rm_sticks").write_text("")       # root's rm leaves it in place
+    (box["stub"] / "wifi_gone").write_text("")       # NetworkManager side is clean
+    p = _wrapper(box)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert "keyfile or supplicant config is still there" in p.stdout
+    assert not any(c.startswith("uninstall") for c in _calls(box))
+
+
+def test_an_odd_state_dir_is_never_cleared_recursively(box):
+    env = {**box["env"], "NETMON_STATE_DIR": "relative/state"}
+    (box["root"] / "relative" / "state").mkdir(parents=True)
+    (box["root"] / "relative" / "state" / "decommissioned").write_text("{}")
+    (box["root"] / "relative" / "state" / "bundles").mkdir()
+    p = subprocess.run([box["bash"], "scripts/netmon-checkin.sh"], cwd=box["root"], env=env,
+                       capture_output=True, text=True, timeout=120)
+    assert p.returncode == 1, p.stdout + p.stderr
+    assert (box["root"] / "relative" / "state" / "bundles").exists()
