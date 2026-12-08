@@ -271,7 +271,7 @@ def test_wrapper_recreates_the_collector_alone_and_starts_a_stopped_postgres():
     # now changes (NETMON_CONFIG_VERSION), and must not be recreated for it.
     assert "up -d --no-build --force-recreate --no-deps collector" in body
     assert body.count("--force-recreate") == 1
-    assert "start postgres" in body
+    assert "up -d --no-build --no-recreate --no-deps postgres" in body   # creates a missing one, never recreates
     assert CHECKIN.count("if recreate_collector; then") == 3
 
 

@@ -167,8 +167,10 @@ fi
 recreate_collector() {
     "${DC[@]}" up -d --no-build --force-recreate --no-deps collector >/dev/null 2>&1 || return 1
     if ! "${DC[@]}" ps --status running 2>/dev/null | grep -q netmon-postgres; then
+        # --no-recreate: creates a postgres container that is missing, starts a
+        # stopped one, never recreates an existing one (`start` cannot create).
         log "postgres is not running; starting it"
-        "${DC[@]}" start postgres >/dev/null 2>&1 || log "WARN: could not start postgres"
+        "${DC[@]}" up -d --no-build --no-recreate --no-deps postgres >/dev/null 2>&1             || log "WARN: could not start postgres"
     fi
     return 0
 }

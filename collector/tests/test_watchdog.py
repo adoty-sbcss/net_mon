@@ -105,7 +105,9 @@ def run(wd: dict, fn: str, **extra: str) -> str:
         [wd["bash"], "-c", f". ./netmon-watchdog.sh; {fn}; echo ACTIONS=$ACTIONS"],
         cwd=wd["root"] / "scripts", env=env, capture_output=True, text=True, timeout=120,
     )
-    return p.stdout + p.stderr
+    out = p.stdout + p.stderr
+    assert p.returncode == 0 and "ACTIONS=" in out, out      # the shell itself must not have failed
+    return out
 
 
 def calls(wd: dict) -> str:
