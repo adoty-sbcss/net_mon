@@ -138,7 +138,7 @@ def upload_file_blob(local_path: Path) -> str:
                 target = get_upload_target(local_path.name)
                 continue
             raise BlobUploadError(f"blob PUT HTTP {exc.code}: {exc.reason}") from exc
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        except (urllib.error.URLError, OSError, TimeoutError, ValueError) as exc:
             raise BlobUploadError(f"blob PUT failed: {exc}") from exc
 
     raise BlobUploadError("blob upload failed after re-mint")

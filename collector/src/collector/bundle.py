@@ -121,7 +121,7 @@ def _atomic_zip(final: Path) -> Iterator[zipfile.ZipFile]:
     tmp = final.with_name(f".{final.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
     _restrict_bundle_dir(final.parent)
     try:
-        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(str(tmp), os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         with os.fdopen(fd, "w+b") as fh, zipfile.ZipFile(fh, "w", compression=zipfile.ZIP_DEFLATED) as z:
             yield z
         os.replace(tmp, final)

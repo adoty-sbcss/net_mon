@@ -10,7 +10,8 @@ import urllib.request
 
 import pytest
 
-from collector import blob_upload, checkin, transport_guard as tg
+from collector import blob_upload, checkin
+from collector import transport_guard as tg
 
 
 @pytest.mark.parametrize("url", [
@@ -111,12 +112,15 @@ def test_a_plain_http_dashboard_is_never_contacted(monkeypatch):
         blob_upload._post_json("http://netmon.example.org/api/sensor/bundle-upload-url", "nms1_tok", {})
 
 
-def test_a_redirect_is_not_followed_and_the_token_goes_nowhere_else(monkeypatch):
+# 301/302/303 are the ones that matter: plain urllib re-sends a POST there as a GET
+# with the Authorization header kept. (It already refuses a POST on 307/308.)
+@pytest.mark.parametrize("code", [301, 302, 303, 307, 308])
+def test_a_redirect_is_not_followed_and_the_token_goes_nowhere_else(monkeypatch, code):
     monkeypatch.delenv(tg.ALLOW_INSECURE_ENV, raising=False)
     elsewhere = _Server(lambda h: _json(h, 200, {"commands": [{"command": "open-console"}]}))
 
     def redirect(h):
-        h.send_response(307)
+        h.send_response(code)
         h.send_header("Location", f"{elsewhere.url}/api/sensor/checkin")
         h.send_header("Content-Length", "0")
         h.end_headers()
@@ -124,7 +128,7 @@ def test_a_redirect_is_not_followed_and_the_token_goes_nowhere_else(monkeypatch)
     front = _Server(redirect)
     try:
         payload, status = checkin._post_status(f"{front.url}/api/sensor/checkin", "nms1_tok", {})
-        assert payload is None and status == 307
+        assert payload is None and status == code
         assert len(front.hits) == 1 and elsewhere.hits == []
         with pytest.raises(urllib.error.HTTPError):
             blob_upload._post_json(f"{front.url}/api/sensor/bundle-upload-url", "nms1_tok", {})
@@ -143,3 +147,21 @@ def test_every_credentialed_request_uses_the_guard():
         src = inspect.getsource(mod)
         assert "urlopen(" not in src, f"{mod.__name__} calls urlopen directly; use transport_guard.open_authenticated"
         assert "open_authenticated(" in src
+
+
+def test_loopback_http_never_goes_through_a_proxy(monkeypatch):
+    """With http_proxy set, the default opener would send the token to the proxy."""
+    monkeypatch.delenv(tg.ALLOW_INSECURE_ENV, raising=False)
+    proxy = _Server(lambda h: _json(h, 200, {"via": "proxy"}))
+    real = _Server(lambda h: _json(h, 200, {"via": "direct"}))
+    for k in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(k, raising=False)
+    for k in ("http_proxy", "HTTP_PROXY"):
+        monkeypatch.setenv(k, proxy.url)
+    try:
+        payload, status = checkin._post_status(f"{real.url}/api/sensor/checkin", "nms1_tok", {})
+        assert status == 200 and payload == {"via": "direct"}
+        assert proxy.hits == [] and len(real.hits) == 1
+    finally:
+        proxy.close()
+        real.close()

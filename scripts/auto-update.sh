@@ -467,9 +467,12 @@ fi
 # told otherwise, and git resolves the short name "origin/main" to a TAG of that name
 # before the branch. Tags are not protected the way main is, so one named origin/main
 # pointing at an old commit would have steered every unpinned box back to it
-# (security review 2026-12-21).
+# (security review 2026-12-21). The fetch names both sides in full for the same
+# reason (a TAG named "main" would otherwise be what "origin main" fetches, and the
+# branch ref would silently stop moving), and so it does not depend on how the
+# clone's fetch mapping happens to be configured.
 MAIN_REF="refs/remotes/origin/main"
-if ! fetch_err="$(git fetch --quiet --no-tags origin main 2>&1)"; then
+if ! fetch_err="$(git fetch --quiet --no-tags origin '+refs/heads/main:refs/remotes/origin/main' 2>&1)"; then
     if printf '%s' "$fetch_err" | grep -qi "dubious ownership"; then
         log "git fetch failed: dubious repo ownership persists after self-heal. Run:  sudo chown -R $SERVICE_USER:$SERVICE_GROUP $REPO_DIR"
         # Last-resort: re-clone fresh + re-exec. exec's away on success; returns

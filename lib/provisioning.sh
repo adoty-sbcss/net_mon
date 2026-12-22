@@ -78,8 +78,11 @@ secure_provisioning_file() {
     if chmod 600 "$f" 2>/dev/null || ${SUDO:-} chmod 600 "$f" 2>/dev/null; then
         return 0
     fi
-    warn "could not restrict $f to its owner (it holds the enrolment key); run: chmod 600 $f" 2>/dev/null \
-        || echo "WARN: could not restrict $f to its owner; run: chmod 600 $f" >&2
+    if declare -F warn >/dev/null; then
+        warn "could not restrict $f to its owner (it holds the enrolment key); run: chmod 600 $f"
+    else
+        echo "WARN: could not restrict $f to its owner (it holds the enrolment key); run: chmod 600 $f" >&2
+    fi
     return 0
 }
 

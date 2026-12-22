@@ -57,6 +57,11 @@ env_ensure_file
 # Copy every NETMON_* assignment from the provisioning file straight into the
 # live env file (the wizard uses these as prompt defaults; we apply as-is).
 applied=0
+# Read it up front, through sudo if it is not ours to read (an earlier run makes a
+# root-owned file owner-only). An unreadable file stops here: carrying on would
+# report "applied 0 settings" as if that were success.
+prov_text="$(cat "$PROV" 2>/dev/null)" || prov_text="$(${SUDO:-} cat "$PROV" 2>/dev/null)" \
+    || die "cannot read $PROV (try: sudo ./install.sh)"
 while IFS= read -r line; do
     [[ "$line" =~ ^NETMON_[A-Z0-9_]+= ]] || continue
     key="${line%%=*}"
@@ -65,7 +70,7 @@ while IFS= read -r line; do
     val="${val#\"}" # strip one pair of surrounding quotes if present
     set_value "$key" "$val"
     applied=$((applied + 1))
-done < "$PROV"
+done <<< "$prov_text"
 # The provisioning file holds the shared enrolment key: owner-only from here on.
 secure_provisioning_file "$PROV"
 ok "applied $applied setting(s) to $NETMON_ENV_FILE"

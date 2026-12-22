@@ -78,6 +78,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
+# Plain http is only ever allowed to this machine (or on a lab box that opted out).
+# It must then go DIRECT: with http_proxy set, the default opener would hand the
+# request, token and all, to the proxy in clear text.
+_DIRECT_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
 
 
 def open_authenticated(req: urllib.request.Request, timeout: float) -> Any:
@@ -89,4 +93,5 @@ def open_authenticated(req: urllib.request.Request, timeout: float) -> Any:
     problem = url_problem(req.full_url)
     if problem:
         raise InsecureUrlError(f"refusing to contact {urlsplit(req.full_url).hostname or 'the dashboard'}: {problem}")
-    return _OPENER.open(req, timeout=timeout)
+    opener = _OPENER if urlsplit(req.full_url).scheme.lower() == "https" else _DIRECT_OPENER
+    return opener.open(req, timeout=timeout)

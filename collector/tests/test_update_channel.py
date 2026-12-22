@@ -74,6 +74,11 @@ def repo(tmp_path: Path) -> dict[str, str]:
 # --- auto-update.sh -------------------------------------------------------
 
 CHANNEL_BLOCK = _between(UPDATER, "channel_env_known() {", "\n# Reconcile image")
+# The block resolves main through MAIN_REF, assigned earlier in the script: take
+# the script's own line, so the test runs the value production runs.
+_MAIN_REF_LINES = [ln for ln in UPDATER.splitlines() if ln.startswith("MAIN_REF=")]
+assert len(_MAIN_REF_LINES) == 1, _MAIN_REF_LINES
+MAIN_REF_LINE = _MAIN_REF_LINES[0]
 
 UPDATER_HARNESS = """\
 set -euo pipefail
@@ -89,7 +94,7 @@ ENV_FILE="${T_ENV_FILE:-/nonexistent-netmon-dir/netmon.env}"
 RESULT_STATUS="unset"; RESULT_REASON="unset"; REMOTE=""; IMAGE_TAG=""
 trap 'printf "STATUS=%s\\nREASON=%s\\nREMOTE=%s\\nIMAGE_TAG=%s\\n" "$RESULT_STATUS" "$RESULT_REASON" "$REMOTE" "$IMAGE_TAG"' EXIT
 LOCAL=$(git rev-parse HEAD)
-"""
+""" + MAIN_REF_LINE + "\n"
 
 
 def _resolve(
@@ -228,3 +233,21 @@ def test_weekly_refresh_never_moves_the_checkout() -> None:
     for forbidden in ("git pull", "git fetch", "git reset", "git checkout"):
         assert forbidden not in code, forbidden
     assert "update_lock_take" in code
+
+
+# --- security review 2026-12-21: a tag must not stand in for main ------------
+
+def test_main_is_named_by_its_full_ref_and_fetched_by_an_explicit_refspec() -> None:
+    assert MAIN_REF_LINE == 'MAIN_REF="refs/remotes/origin/main"'
+    assert "git fetch --quiet --no-tags origin '+refs/heads/main:refs/remotes/origin/main'" in UPDATER
+    # No executable line resolves the short name any more.
+    git_lines = [ln for ln in UPDATER.splitlines() if not ln.lstrip().startswith("#") and "git " in ln]
+    assert not [ln for ln in git_lines if "origin/main" in ln and "refs/remotes/origin/main" not in ln]
+
+
+@pytest.mark.parametrize("channel", ["stable", "canary"])
+def test_a_tag_named_like_main_cannot_steer_an_unpinned_box(repo, tmp_path, channel) -> None:
+    # git resolves the short name "origin/main" to refs/tags/origin/main first.
+    _git(Path(repo["root"]), "tag", "origin/main", repo["a"])
+    out = _resolve(repo, tmp_path, channel, "")
+    assert out["REMOTE"] == repo["b"], out["log"]
