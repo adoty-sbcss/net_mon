@@ -43,7 +43,7 @@ That's it. `setup.sh` is **safe to re-run** any time — it skips steps that are
 The dashboard URL and the shared enrollment **bootstrap key** are identical on every box, so you can bake them in and let the technician type *only the site identity*. Before running `setup.sh`, drop a provisioning file in the cloned repo:
 
 ```bash
-cp config/provisioning.env.example config/provisioning.env
+install -m 600 config/provisioning.env.example config/provisioning.env   # owner-only: it holds the key
 # paste the URL + key the dashboard shows under
 #   Settings → Ingestion → Sensor auto-enrollment
 $EDITOR config/provisioning.env

@@ -88,7 +88,7 @@ def test_post_status_keeps_the_body_of_a_410(monkeypatch):
     def urlopen(req, timeout=0):
         raise urllib.error.HTTPError(req.full_url, 410, "Gone", {}, io.BytesIO(b'{"error":"decommissioned","decommissioned":true}'))
 
-    monkeypatch.setattr(checkin.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(checkin, "open_authenticated", urlopen)
     payload, status = checkin._post_status("https://d.example/api/sensor/checkin", "tok", {})
     assert payload is None and status == 410
     assert checkin._LAST_ERROR_BODY == {"error": "decommissioned", "decommissioned": True}
@@ -98,7 +98,7 @@ def test_post_status_keeps_no_body_for_other_errors(monkeypatch):
     def urlopen(req, timeout=0):
         raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b'{"decommissioned":true}'))
 
-    monkeypatch.setattr(checkin.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(checkin, "open_authenticated", urlopen)
     checkin._post_status("https://d.example/api/sensor/checkin", "tok", {})
     assert checkin._LAST_ERROR_BODY is None
 
@@ -580,3 +580,17 @@ def test_a_partial_removal_keeps_only_the_survivor_recorded(box):
     assert p.returncode == 1, p.stdout + p.stderr
     assert _volumes(box) == ["repo_postgres-data"]
     assert (box["state"] / "decommission-volume").read_text().split() == ["repo_postgres-data"]
+
+
+def test_half_written_secret_files_are_wiped_too(box):
+    """A write cut off before its rename leaves `<name>.tmp` holding the credentials
+    (the collector's atomic writer); the wipe must not leave those behind."""
+    st, etc = box["state"], box["etc"]
+    for f in SECRET_FILES:
+        (st / f"{f}.tmp").write_text("secret")
+    (etc / "netmon.env.tmp").write_text("NETMON_WIFI_JOIN_SECRET=psk123\n")
+    p = _wrapper(box)
+    assert p.returncode == 0, p.stdout + p.stderr
+    for f in SECRET_FILES:
+        assert not (st / f"{f}.tmp").exists(), f
+    assert not (etc / "netmon.env.tmp").exists()

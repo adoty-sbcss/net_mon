@@ -68,6 +68,34 @@ def build_bundle(scan_id: int, output_path: str | None = None) -> Path:
 # ---------------------------------------------------------------------------
 
 
+_BUNDLE_DIRS_RESTRICTED: set[str] = set()
+
+
+def _restrict_bundle_dir(d: Path) -> None:
+    """Close the bundle directory and the archives already in it to other accounts.
+
+    Existing boxes have a 0755 directory full of 0644 archives; this repairs them
+    from inside the collector, once per process, so no host-side step is needed.
+    Group access stays (0750): the directory belongs to the service account, which
+    prunes old archives by name. Best-effort: a failure here must never cost a bundle.
+    """
+    key = str(d)
+    if key in _BUNDLE_DIRS_RESTRICTED:
+        return
+    _BUNDLE_DIRS_RESTRICTED.add(key)
+    try:
+        # Only the box's own bundle directory: a bundle built to a path somebody
+        # chose by hand must not change that directory's mode or its other files.
+        if d.resolve() != Path(get_settings().bundle_dir).resolve():
+            return
+        os.chmod(d, 0o750)
+        for entry in os.scandir(d):
+            if entry.is_file(follow_symlinks=False) and entry.name.endswith((".zip", ".tmp")):
+                os.chmod(entry.path, 0o600)
+    except OSError:
+        pass
+
+
 @contextmanager
 def _atomic_zip(final: Path) -> Iterator[zipfile.ZipFile]:
     """Yield a ZipFile that builds at a unique temp path beside `final`, then
@@ -82,14 +110,19 @@ def _atomic_zip(final: Path) -> Iterator[zipfile.ZipFile]:
 
     The temp name is dot-prefixed + `.tmp` and pid + random tagged: unique against a
     concurrent process AND a leftover from a crashed one, and ignored by anything
-    consuming bundles (which go by exact DB-recorded filename anyway). Deliberately
-    NOT tempfile.mkstemp — that forces 0600, whereas letting ZipFile create the file
-    keeps the umask-derived mode bundles have always had (os.replace preserves the
-    temp's mode).
+    consuming bundles (which go by exact DB-recorded filename anyway).
+
+    The file is created 0600 (os.replace keeps the temp's mode). A bundle carries
+    snmp_credentials.json, the read communities that work per device, and it used
+    to take the umask's mode: 0644 in a 0755 directory, readable by every local
+    account on the box (security review 2026-12-21). Only the collector, as root,
+    reads bundles back (the uploader); nothing on the host reads their contents.
     """
     tmp = final.with_name(f".{final.name}.{os.getpid()}.{uuid4().hex[:8]}.tmp")
+    _restrict_bundle_dir(final.parent)
     try:
-        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED) as z:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w+b") as fh, zipfile.ZipFile(fh, "w", compression=zipfile.ZIP_DEFLATED) as z:
             yield z
         os.replace(tmp, final)
     finally:

@@ -103,7 +103,7 @@ def test_upload_file_blob_remints_once_on_403(monkeypatch, tmp_path):
             raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
         return _Resp(201)
 
-    monkeypatch.setattr(blob_upload.urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(blob_upload, "open_authenticated", fake_urlopen)
 
     remote = blob_upload.upload_file_blob(p)
 
@@ -123,7 +123,7 @@ def test_upload_file_blob_raises_after_persistent_403(monkeypatch, tmp_path):
     def always_403(req, timeout=None):
         raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, None)
 
-    monkeypatch.setattr(blob_upload.urllib.request, "urlopen", always_403)
+    monkeypatch.setattr(blob_upload, "open_authenticated", always_403)
 
     with pytest.raises(blob_upload.BlobUploadError):
         blob_upload.upload_file_blob(p)

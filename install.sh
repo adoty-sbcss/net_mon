@@ -66,6 +66,8 @@ while IFS= read -r line; do
     set_value "$key" "$val"
     applied=$((applied + 1))
 done < "$PROV"
+# The provisioning file holds the shared enrolment key: owner-only from here on.
+secure_provisioning_file "$PROV"
 ok "applied $applied setting(s) to $NETMON_ENV_FILE"
 
 # --- 4. Docker engine + compose -------------------------------------------

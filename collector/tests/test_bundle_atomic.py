@@ -10,6 +10,7 @@ way the sensor ships a broken bundle and the hour's scans are lost.
 """
 from __future__ import annotations
 
+import os
 import zipfile
 
 import pytest
@@ -92,3 +93,52 @@ def test_concurrent_builders_never_expose_a_partial_file(tmp_path):
         assert z.read("who.txt") == b"builder-a"
         assert z.testzip() is None
     assert [p.name for p in tmp_path.iterdir()] == [final.name]
+
+
+# --- security review 2026-12-21: a bundle carries SNMP communities ---------------
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_a_bundle_is_owner_only_whatever_the_umask(tmp_path, monkeypatch):
+    from collector import bundle
+
+    monkeypatch.setattr(bundle, "_BUNDLE_DIRS_RESTRICTED", set())
+    old = os.umask(0o022)
+    try:
+        final = tmp_path / "b.zip"
+        with bundle._atomic_zip(final) as z:
+            z.writestr("snmp_credentials.json", "{}")
+    finally:
+        os.umask(old)
+    assert (final.stat().st_mode & 0o777) == 0o600
+    assert zipfile.ZipFile(final).namelist() == ["snmp_credentials.json"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+def test_the_bundle_directory_and_old_archives_are_closed_once(tmp_path, monkeypatch):
+    from collector import bundle
+
+    bdir = tmp_path / "bundles"
+    bdir.mkdir(mode=0o755)
+    os.chmod(bdir, 0o755)
+    old_zip = bdir / "old.zip"
+    old_zip.write_bytes(b"x")
+    os.chmod(old_zip, 0o644)
+    other = bdir / "notes.txt"
+    other.write_text("x")
+    os.chmod(other, 0o644)
+    monkeypatch.setattr(bundle, "_BUNDLE_DIRS_RESTRICTED", set())
+    monkeypatch.setattr(bundle, "get_settings", lambda: type("S", (), {"bundle_dir": bdir})())
+    with bundle._atomic_zip(bdir / "new.zip") as z:
+        z.writestr("a", "b")
+    assert (bdir.stat().st_mode & 0o777) == 0o750
+    assert (old_zip.stat().st_mode & 0o777) == 0o600
+    assert (other.stat().st_mode & 0o777) == 0o644          # not ours: left alone
+
+    # A hand-picked output directory is never re-moded.
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    os.chmod(elsewhere, 0o755)
+    with bundle._atomic_zip(elsewhere / "x.zip") as z:
+        z.writestr("a", "b")
+    assert (elsewhere.stat().st_mode & 0o777) == 0o755
+    assert ((elsewhere / "x.zip").stat().st_mode & 0o777) == 0o600

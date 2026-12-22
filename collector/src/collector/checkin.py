@@ -43,6 +43,7 @@ from . import uploader as uploader_mod
 from .config import get_settings
 from .db import list_scan_runs
 from .logging_setup import audit
+from .transport_guard import open_authenticated
 
 log = structlog.get_logger(__name__)
 
@@ -93,7 +94,9 @@ def _post_status(url: str, token: str | None, body: dict) -> tuple[dict | None, 
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, method="POST", headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        # transport_guard: https only, no redirects (a refusal is logged below as a
+        # request that never completed, so it can never look like a 401 or a 410).
+        with open_authenticated(req, timeout=25) as resp:
             raw = resp.read().decode("utf-8") or "{}"
             return json.loads(raw), resp.status
     except urllib.error.HTTPError as exc:
@@ -1361,9 +1364,10 @@ def _run_command(command: str) -> tuple[str, dict]:
 
 def _store_token(token: str) -> None:
     try:
-        TOKEN_FILE.parent.mkdir(parents=True, exist_ok=True)
-        TOKEN_FILE.write_text(token)
-        TOKEN_FILE.chmod(0o600)
+        # Created 0600 before the token is written: write_text + chmod left it
+        # world-readable (umask 022) for a moment, and a chmod does not close a
+        # descriptor another local process already opened.
+        _write_file_atomic(TOKEN_FILE, token, 0o600)
     except Exception as exc:  # noqa: BLE001
         log.warning("could not store enroll token", error=str(exc))
 

@@ -29,6 +29,7 @@ from pathlib import Path
 import structlog
 
 from .config import get_settings
+from .transport_guard import open_authenticated
 
 log = structlog.get_logger(__name__)
 
@@ -62,7 +63,7 @@ def _post_json(url: str, token: str, body: dict) -> dict:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, method="POST", headers=headers)
-    with urllib.request.urlopen(req, timeout=_MINT_TIMEOUT_SEC) as resp:
+    with open_authenticated(req, timeout=_MINT_TIMEOUT_SEC) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
@@ -124,7 +125,8 @@ def upload_file_blob(local_path: Path) -> str:
                         "Content-MD5": md5_b64,
                     },
                 )
-                with urllib.request.urlopen(req, timeout=_BLOB_TIMEOUT_SEC) as resp:
+                # The SAS URL is itself the credential: same https-only, no-redirect door.
+                with open_authenticated(req, timeout=_BLOB_TIMEOUT_SEC) as resp:
                     if resp.status in (200, 201):
                         log.info("blob upload complete", file=local_path.name,
                                  size=size, blob=target["blobPath"])

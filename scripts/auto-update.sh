@@ -463,7 +463,13 @@ fi
 
 # 1. Fetch latest refs. Distinguish a genuine network failure from a lingering
 # ownership problem (REL-2) so the journal says something actionable.
-if ! fetch_err="$(git fetch --quiet origin main 2>&1)"; then
+# --no-tags, and the full ref name below: a tag is fetched along with main unless
+# told otherwise, and git resolves the short name "origin/main" to a TAG of that name
+# before the branch. Tags are not protected the way main is, so one named origin/main
+# pointing at an old commit would have steered every unpinned box back to it
+# (security review 2026-12-21).
+MAIN_REF="refs/remotes/origin/main"
+if ! fetch_err="$(git fetch --quiet --no-tags origin main 2>&1)"; then
     if printf '%s' "$fetch_err" | grep -qi "dubious ownership"; then
         log "git fetch failed: dubious repo ownership persists after self-heal. Run:  sudo chown -R $SERVICE_USER:$SERVICE_GROUP $REPO_DIR"
         # Last-resort: re-clone fresh + re-exec. exec's away on success; returns
@@ -478,7 +484,7 @@ if ! fetch_err="$(git fetch --quiet origin main 2>&1)"; then
 fi
 # REL-9: tell the dashboard where main is (reported at check-in as mainTip), so it
 # can choose the canary's next release without asking GitHub itself.
-state_write "$MAIN_TIP_FILE" "$(git rev-parse origin/main 2>/dev/null || true)" || true
+state_write "$MAIN_TIP_FILE" "$(git rev-parse --verify --quiet "$MAIN_REF^{commit}" 2>/dev/null || true)" || true
 
 LOCAL=$(git rev-parse HEAD)
 
@@ -525,7 +531,7 @@ case "$UPDATE_CHANNEL" in
         exit 0
         ;;
     canary)
-        REMOTE=$(git rev-parse origin/main)
+        REMOTE=$(git rev-parse --verify "$MAIN_REF^{commit}")
         IMAGE_TAG="$REMOTE"
         log "update channel=canary -> origin/main ${REMOTE:0:8} (immutable image :${REMOTE:0:8})"
         ;;
@@ -535,12 +541,12 @@ case "$UPDATE_CHANNEL" in
             *) log "WARN: unknown update channel '${UPDATE_CHANNEL}'; treating it as stable" ;;
         esac
         if [[ -z "$UPDATE_REF" ]]; then
-            REMOTE=$(git rev-parse origin/main)
+            REMOTE=$(git rev-parse --verify "$MAIN_REF^{commit}")
             IMAGE_TAG="$REMOTE"
             log "update channel=stable -> origin/main ${REMOTE:0:8} (immutable image :${REMOTE:0:8})"
         elif REMOTE=$(git rev-parse --verify --quiet "${UPDATE_REF}^{commit}" 2>/dev/null) \
                 && [[ "$REMOTE" =~ ^[0-9a-f]{40,64}$ ]] \
-                && git merge-base --is-ancestor "$REMOTE" origin/main 2>/dev/null; then
+                && git merge-base --is-ancestor "$REMOTE" "$MAIN_REF" 2>/dev/null; then
             # Pinned to an exact commit -> the immutable per-commit image tag.
             IMAGE_TAG="$REMOTE"
             log "update channel=stable; pinned -> ${REMOTE:0:8} (image :${REMOTE:0:8})"

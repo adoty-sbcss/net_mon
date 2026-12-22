@@ -35,7 +35,8 @@ ensure_paths() {
     # Create the canonical directory tree if missing.
     $SUDO install -d -m 750 -o "$NETMON_OWNER_USER" -g "$NETMON_OWNER_USER" "$NETMON_ETC_DIR"
     $SUDO install -d -m 755 -o "$NETMON_OWNER_USER" -g "$NETMON_OWNER_USER" "$NETMON_VAR_DIR"
-    $SUDO install -d -m 755 -o "$NETMON_OWNER_USER" -g "$NETMON_OWNER_USER" "$NETMON_BUNDLES_DIR"
+    # 0750: every bundle carries the SNMP read communities that work per device.
+    $SUDO install -d -m 750 -o "$NETMON_OWNER_USER" -g "$NETMON_OWNER_USER" "$NETMON_BUNDLES_DIR"
     # 0700: the dumps in here are full database copies, SNMP communities included.
     $SUDO install -d -m 700 -o "$NETMON_OWNER_USER" -g "$NETMON_OWNER_USER" "$NETMON_DB_SNAPSHOTS_DIR"
     $SUDO install -d -m 755 -o "$NETMON_OWNER_USER" -g "$NETMON_OWNER_USER" "$NETMON_LOG_DIR"
