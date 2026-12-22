@@ -96,8 +96,14 @@ wipe_pushed_secrets() {
              "$STATE_DIR"/device_configs.json "$STATE_DIR"/device-config-redact.key \
              "$ETC_DIR"/snmp.yaml "$ETC_DIR"/provisioning.env "$REPO_DIR"/config/provisioning.env \
              ${NETMON_PROVISIONING_FILE:+"$NETMON_PROVISIONING_FILE"}; do
-        as_root rm -f "$f" || { log "WARN: could not remove $f"; failed=1; }
+        # ...and its "<name>.tmp": the collector writes each of these atomically
+        # through that sibling, and a write cut off before the rename leaves the
+        # credentials there.
+        as_root rm -f "$f" "$f.tmp" || { log "WARN: could not remove $f"; failed=1; }
     done
+    # Same for the env file's own half-written sibling (the env file itself stays,
+    # blanked above).
+    as_root rm -f "$NETMON_ENV.tmp" || { log "WARN: could not remove $NETMON_ENV.tmp"; failed=1; }
     # A recursive delete only under a RESOLVED absolute state dir that is not / (an
     # odd NETMON_STATE_DIR override, /./ or a symlink to /, must not aim it anywhere
     # else). A state dir that is not there has nothing to clear.

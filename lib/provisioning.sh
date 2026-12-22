@@ -65,10 +65,32 @@ provisioning_default() {
 # empty/unset. This makes the values show up as the bracketed default at each
 # prompt, so the tech can accept with Enter. Existing values are never
 # clobbered, so re-running the wizard is safe.
+# secure_provisioning_file FILE — a provisioning file carries the shared enrolment
+# bootstrap key. Copied from the tracked example with an ordinary umask it is
+# 0644, readable by every local account for as long as the checkout is kept
+# (security review 2026-12-21). Whoever consumes one makes it owner-only.
+# Best-effort: a read-only or foreign-owned file is reported, not fatal.
+secure_provisioning_file() {
+    local f="$1" mode
+    [[ -n "$f" && -f "$f" ]] || return 0
+    mode="$(stat -c '%a' "$f" 2>/dev/null || echo "")"
+    [[ "$mode" == "600" || "$mode" == "400" ]] && return 0
+    if chmod 600 "$f" 2>/dev/null || ${SUDO:-} chmod 600 "$f" 2>/dev/null; then
+        return 0
+    fi
+    if declare -F warn >/dev/null; then
+        warn "could not restrict $f to its owner (it holds the enrolment key); run: chmod 600 $f"
+    else
+        echo "WARN: could not restrict $f to its owner (it holds the enrolment key); run: chmod 600 $f" >&2
+    fi
+    return 0
+}
+
 seed_env_from_provisioning() {
     local src
     src="$(provisioning_file_path)"
     [[ -z "$src" ]] && return 0
+    secure_provisioning_file "$src"
 
     log "Applying provisioning defaults from $src (press Enter at prompts to accept)"
 

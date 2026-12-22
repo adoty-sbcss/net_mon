@@ -201,10 +201,12 @@ def step(
                 s["since"] = now
             s["state"], s["fails"] = "up", 0
         elif not blind:
-            s["fails"] = int(s.get("fails") or 0) + 1
+            prev_fails = s.get("fails")
+            fails = (prev_fails if isinstance(prev_fails, int) else 0) + 1
+            s["fails"] = fails
             if s.get("first_up_at") is None:
                 s["state"] = "never"  # never seen up from here: a reachability gap
-            elif s["state"] != "down" and s["fails"] >= DOWN_AFTER_FAILS:
+            elif s["state"] != "down" and fails >= DOWN_AFTER_FAILS:
                 s["state"], s["since"] = "down", now
                 emit({"key": k, "ip": t["ip"], "edge": "down", "at": now, "fails": s["fails"]})
         new[k] = s
