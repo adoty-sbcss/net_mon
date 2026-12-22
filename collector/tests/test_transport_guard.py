@@ -158,7 +158,18 @@ def test_loopback_http_never_goes_through_a_proxy(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     for k in ("http_proxy", "HTTP_PROXY"):
         monkeypatch.setenv(k, proxy.url)
+    # An opener reads the proxy environment when it is BUILT. Rebuild the ordinary
+    # one now so it really would use the proxy; otherwise this test passes on
+    # nothing (it did, against the code before the direct opener existed).
+    proxied = urllib.request.build_opener(tg._NoRedirect)
+    monkeypatch.setattr(tg, "_OPENER", proxied)
     try:
+        # Positive control: the ordinary opener DOES send loopback http to the proxy.
+        req = urllib.request.Request(f"{real.url}/control", data=b"{}", method="POST")
+        with proxied.open(req, timeout=5) as resp:
+            assert json.loads(resp.read()) == {"via": "proxy"}
+        assert len(proxy.hits) == 1 and real.hits == []
+        proxy.hits.clear()
         payload, status = checkin._post_status(f"{real.url}/api/sensor/checkin", "nms1_tok", {})
         assert status == 200 and payload == {"via": "direct"}
         assert proxy.hits == [] and len(real.hits) == 1
